@@ -40,8 +40,9 @@ The toolbar's **TypeTorch** button opens the dock widget (its icon follows the c
   (re)connect rescans the hot assets and runs a quiet **Check** against that serve. **Reconnect** starts over (a full
   resync); **Auto-connect: on/off** (per place); **Connect anyway** shows when the only serve found is for another
   experience.
-- **Server**: which serve this Studio uses (this computer's, or a paired remote). The pairing link box is always there:
-  paste a new link and **Pair** to switch, or **Use this computer's serve** to go back from a remote.
+- **Server**: which serve this experience uses (this computer's, or a paired remote), saved per experience so two
+  Studios with two serves stay apart. The pairing link box is always there: paste a new link and **Pair** to switch, or
+  **Use this computer's serve** to go back from a remote.
 - **Playtest**: **Live playtest: on/off**. On, the playtest's server syncs code into the running game and the kernel
   (0.5.4+) reloads on changes, with no Stop + Play.
 - **Hot assets**: the hot assets marked in the place and what the last check found. **Add** marks the Explorer

@@ -442,7 +442,7 @@ function Panel:renderAssets(state)
 	self.markButtons.Visible = self.addButton.Visible or self.removeButton.Visible
 	-- Check: there are hot assets and serve is attached. Upload and Publish: the last check, or the lockfile, says
 	-- something would change and nothing has a problem. All hidden while a job runs.
-	local idle = state.server ~= nil and not (assets.job and assets.job.state == "running")
+	local idle = state.server ~= nil and not state.foreign and not (assets.job and assets.job.state == "running")
 	self.checkButton.Visible = idle and (#assets.marked > 0 or lockCount > 0)
 	self.uploadButton.Visible = idle and pending > 0 and problems == 0
 	self.deployButton.Visible = self.uploadButton.Visible

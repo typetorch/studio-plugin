@@ -327,6 +327,22 @@ function Assets.export(): (boolean, any)
 		}
 end
 
+-- A check's change whose bytes differ while its content doesn't: Studio re-saved ids or metadata. Needs a real
+-- comparison against the lockfile's version (baseline "state"): every instance matched and no property, decoded or
+-- not, differs. A moved asset still has its new path to publish.
+function Assets.isMetadataOnly(change): boolean
+	local diff = change.diff
+	return change.status == "updated"
+		and change.moved == nil
+		and type(diff) == "table"
+		and diff.baseline == "state"
+		and diff.before ~= nil
+		and diff.after ~= nil
+		and #(diff.entries or {}) == 0
+		and (diff.more or 0) == 0
+		and #(diff.undecoded or {}) == 0
+end
+
 -- A one-line summary of a finished job's JSON answer (cli `typetorch assets status|sync --json`).
 function Assets.describeJob(job): string
 	if job.state == "running" then
@@ -340,12 +356,17 @@ function Assets.describeJob(job): string
 		return "Done"
 	end
 	local counts = { added = 0, updated = 0, removed = 0, unchanged = 0 }
+	local metadataOnly = 0
 	for _, change in result.changes or {} do
-		counts[change.status] = (counts[change.status] or 0) + 1
+		local same = result.dryRun and Assets.isMetadataOnly(change)
+		local status = if same then "unchanged" else change.status
+		counts[status] = (counts[status] or 0) + 1
+		metadataOnly += if same then 1 else 0
 	end
 	local summary = `{counts.added} new, {counts.updated} changed, {counts.removed} removed, {counts.unchanged} unchanged`
 	if result.dryRun then
-		return if result.upToDate then `Up to date ({summary})` else `To publish: {summary}`
+		local nothing = metadataOnly > 0 and counts.added + counts.updated + counts.removed == 0
+		return if result.upToDate or nothing then `Up to date ({summary})` else `To publish: {summary}`
 	end
 	local text = `Uploaded: {summary}`
 	local deploy = result.deploy

@@ -38,7 +38,9 @@ local AGENT_RECONNECT_WAIT = 10
 -- After the playtest sync connects, wait this long before turning LiveReload on: Rojo's first sync isn't a change.
 local LIVE_RELOAD_DELAY = 1
 local LIVE_SETTING = "TypeTorch_livePlaytest"
--- { url, token } of a paired remote serve (`typetorch serve --remote` behind a tunnel); nil: local serve.
+-- { url, token } of a paired remote serve (`typetorch serve --remote` behind a tunnel); nil: local serve. Saved per
+-- experience (remoteKey), as plugin settings are shared by every open Studio. This older key held the one pairing of
+-- all places: the experience it's for takes it over the first time it connects (see adoptOldRemote).
 local REMOTE_SETTING = "TypeTorch_remote"
 -- Must match REMOTE_DEFAULT_PORT in cli src/serve/remote.ts.
 local LOCAL_GATEWAY_PORT = 34890
@@ -59,6 +61,8 @@ local state = {
 	candidates = {} :: { Server },
 	confirmed = {} :: { [number]: boolean }, -- pid -> clicked "Connect anyway"
 	anyway = false, -- an agent asked to connect anyway: accept the server whatever its experience
+	foreign = false, -- the server found is another experience's and not accepted: no hot asset jobs go to it
+	oldRemote = false, -- Control.remote came from the old shared pairing setting, not this experience's
 	emptyProbes = 0,
 	session = nil,
 	lastSyncAt = nil :: number?,
@@ -97,6 +101,11 @@ local checkAssets: () -> ()
 
 local function settingKey(): string
 	return `TypeTorch_autoConnect_{if game.PlaceId ~= 0 then tostring(game.PlaceId) else "local"}`
+end
+
+-- Per experience, not place: one serve answers for all of an experience's places.
+local function remoteKey(): string
+	return `TypeTorch_remote_{if game.GameId ~= 0 then tostring(game.GameId) else "local"}`
 end
 
 -- The serve pid the user (or an agent) accepted for this place with "Connect anyway"; read by the playtest.
@@ -184,6 +193,22 @@ local function choose(found: { Server }): (Server?, boolean)
 		return found[1], false
 	end
 	return nil, false
+end
+
+-- The pairing saved under the old shared key is only kept for the experience its serve is for; any other experience
+-- goes back to this computer's serve. An unpublished place has nothing to compare, and keeps asking "Connect anyway".
+local function adoptOldRemote(found: { Server }): { Server }
+	if not state.oldRemote or game.GameId == 0 then
+		return found
+	end
+	state.oldRemote = false
+	if found[1] and found[1].hello.universeId == game.GameId then
+		state.plugin:SetSetting(remoteKey(), { url = Control.remote.url, token = Control.remote.token })
+		state.plugin:SetSetting(REMOTE_SETTING, nil)
+		return found
+	end
+	Control.remote = nil
+	return Control.discover()
 end
 
 local function stopSession()
@@ -290,9 +315,11 @@ local function loop()
 			waitOrWake(1)
 		else
 			-- Keep finding serve even when not syncing, so an agent's commands still reach this plugin.
-			local found = Control.discover()
+			local found = adoptOldRemote(Control.discover())
 			state.candidates = found
 			local server, matches = choose(found)
+			-- Another experience's serve: shown so it can be accepted, but this place's assets never go to it.
+			state.foreign = server ~= nil and not matches and not state.confirmed[server.hello.pid] and not state.anyway
 			if server then
 				state.emptyProbes = 0
 			else
@@ -408,10 +435,11 @@ local function rememberChanges(job)
 	local diffs = {}
 	for _, change in result.changes do
 		if type(change) == "table" and type(change.key) == "string" then
-			-- after an upload everything it sent is up to date
-			byKey[change.key] = if result.dryRun or change.error then change.status else "unchanged"
+			-- after an upload everything it sent is up to date; so is a check's change with only metadata in it
+			local same = result.dryRun and Assets.isMetadataOnly(change)
+			byKey[change.key] = if same or not (result.dryRun or change.error) then "unchanged" else change.status
 			-- a check's diff per key (cli 0.15.0+; an older serve sends none, and the panel shows no Diff button)
-			if result.dryRun and type(change.diff) == "table" then
+			if result.dryRun and not same and type(change.diff) == "table" then
 				diffs[change.key] = change.diff
 			end
 		end
@@ -460,6 +488,12 @@ function App.runJob(kind: string, quiet: boolean?, auto: boolean?)
 	end
 	-- One job at a time per serve; a job left running on a serve that went away doesn't block the new one.
 	if state.assets.job and state.assets.job.state == "running" and state.assets.jobServer == server then
+		return
+	end
+	if state.foreign then
+		if not quiet then
+			assetsMessage(`{server.hello.project} is another experience's serve: accept it with Connect anyway first`)
+		end
 		return
 	end
 	local check = kind == "assets-status"
@@ -565,7 +599,12 @@ end
 
 -- Drops the connection and starts over (a full resync).
 local function loadRemote()
-	local saved = state.plugin and state.plugin:GetSetting(REMOTE_SETTING)
+	local saved = state.plugin and state.plugin:GetSetting(remoteKey())
+	state.oldRemote = false
+	if saved == nil and state.plugin then
+		saved = state.plugin:GetSetting(REMOTE_SETTING)
+		state.oldRemote = saved ~= nil
+	end
 	if type(saved) == "table" and type(saved.url) == "string" and type(saved.token) == "string" then
 		Control.remote = { url = saved.url, token = saved.token }
 	else
@@ -614,7 +653,7 @@ function App.pairRemote(link: string)
 		render()
 		return
 	end
-	state.plugin:SetSetting(REMOTE_SETTING, { url = url, token = token })
+	state.plugin:SetSetting(remoteKey(), { url = url, token = token })
 	state.remoteMessage = `Paired with {url}`
 	state.lostAt = nil
 	loadRemote()
@@ -623,7 +662,10 @@ end
 
 -- Back to the local serve (the pairing stays valid on the owner's side until they unpair it).
 function App.forgetRemote()
-	state.plugin:SetSetting(REMOTE_SETTING, nil)
+	state.plugin:SetSetting(remoteKey(), nil)
+	if state.oldRemote then
+		state.plugin:SetSetting(REMOTE_SETTING, nil)
+	end
 	state.remoteMessage = "Using the typetorch serve on this computer"
 	state.lostAt = nil
 	loadRemote()
@@ -856,6 +898,13 @@ function App.start(plugin: Plugin)
 		wake()
 	end)
 	loadRemote()
+	-- Publishing the place, or the id arriving after the plugin started: that experience's pairing applies.
+	if RunService:IsEdit() then
+		game:GetPropertyChangedSignal("GameId"):Connect(function()
+			loadRemote()
+			App.reconnect()
+		end)
+	end
 	local saved = plugin:GetSetting(settingKey())
 	state.autoConnect = if saved == nil then true else saved == true
 	Log.setLogLevelThunk(function()
