@@ -1,7 +1,8 @@
 --!strict
 -- HTTP calls to `typetorch serve`'s control API (cli src/serve/protocol.ts). Every request carries X-TypeTorch: 1.
 -- An endpoint is a local port, or a remote serve (`serve --remote` behind a tunnel): its URL and this Studio's device
--- token, sent as `Authorization: Bearer`. With a remote set (Control.remote), discovery asks only it.
+-- token, sent as `Authorization: Bearer`. Discovery (App.luau) asks the paired remote (Control.probe) and this
+-- computer's ports (Control.discoverLocal), and Match.luau decides which one fits the open place.
 
 local HttpService = game:GetService("HttpService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -21,9 +22,9 @@ local KNOWN_PORTS_SETTING = "TypeTorchKnownPorts"
 export type Remote = { url: string, token: string }
 export type Endpoint = number | Remote
 
--- Set by App from the plugin's settings (the panel's Remote card).
+-- Set by App from the plugin's settings (the panel's Server card): the pairing this place considers. It is used only
+-- once its hello matches the place (Match.luau); the bridge (serveBridge) accepts only it.
 Control.remote = nil :: Remote?
-Control.lastRemoteError = nil :: string?
 
 export type Hello = {
 	app: string,
@@ -101,10 +102,13 @@ local function bridged(endpoint: Endpoint, method: string, path: string, body: a
 	return success == true, result
 end
 
--- One request; returns (ok, decoded body or error text). Never throws.
-function Control.request(endpoint: Endpoint, method: string, path: string, body: any?): (boolean, any)
+-- One request; returns (ok, decoded body or error text, failure). Never throws. `failure` says why it failed:
+-- "noAnswer" (no HTTP answer at all), "badResponse" (an answer that isn't JSON: not a serve, or a dead quick tunnel's
+-- error page) or "http" (a serve's JSON error).
+function Control.request(endpoint: Endpoint, method: string, path: string, body: any?): (boolean, any, string?)
 	if Control.viaBridge then
-		return bridged(endpoint, method, path, body)
+		local ok, result = bridged(endpoint, method, path, body)
+		return ok, result, if ok then nil else "noAnswer"
 	end
 	local headers = { ["X-TypeTorch"] = "1", ["Content-Type"] = "application/json" }
 	local url
@@ -121,17 +125,19 @@ function Control.request(endpoint: Endpoint, method: string, path: string, body:
 		Body = if body ~= nil then HttpService:JSONEncode(body) else nil,
 	})
 	if not ok then
-		return false, tostring(response)
+		return false, tostring(response), "noAnswer"
 	end
 	local decoded
 	local decodedOk = pcall(function()
 		decoded = HttpService:JSONDecode(response.Body)
 	end)
 	if not decodedOk then
-		return false, `bad response from {Control.describe(endpoint)}`
+		return false, `bad response from {Control.describe(endpoint)} (HTTP {response.StatusCode})`, "badResponse"
 	end
 	if not response.Success then
-		return false, if type(decoded) == "table" and decoded.error then decoded.error else `HTTP {response.StatusCode}`
+		return false,
+			if type(decoded) == "table" and decoded.error then decoded.error else `HTTP {response.StatusCode}`,
+			"http"
 	end
 	return true, decoded
 end
@@ -249,33 +255,43 @@ local function rememberPort(known: { [number]: boolean }, port: number)
 	end)
 end
 
--- Finds the servers that answer as typetorch serve (or only the remote serve when one is set). serve takes the first
--- free control port, so the ports are probed in order, one at a time: the first port, each port after one that
--- answered, and any port a serve answered on before. It stops at the serve for this experience. With one serve
--- running, Studio asks for HTTP permission once (its port), not once per port of the range.
-function Control.discover(): { { port: Endpoint, hello: Hello } }
-	local remote = Control.remote
-	if remote then
-		local ok, hello = Control.request(remote, "GET", "/tt/hello")
-		if ok and type(hello) == "table" and hello.app == "typetorch-serve" then
-			return { { port = remote, hello = hello } }
-		end
-		Control.lastRemoteError = if ok then "not a typetorch serve" else tostring(hello)
-		return {}
+local function isServe(ok: boolean, hello: any): boolean
+	return ok and type(hello) == "table" and hello.app == "typetorch-serve"
+end
+
+-- Asks one endpoint who it is. Returns ("ok", hello), ("dead", error text) when nothing answers or what answers isn't
+-- a serve (a quick tunnel whose serve restarted answers with Cloudflare's error page), or ("refused", error text)
+-- when a serve answers with an error (e.g. it doesn't know this Studio's token any more).
+function Control.probe(endpoint: Endpoint): (string, any)
+	local ok, hello, failure = Control.request(endpoint, "GET", "/tt/hello")
+	if isServe(ok, hello) then
+		return "ok", hello
 	end
+	if ok then
+		return "dead", "not a typetorch serve"
+	end
+	return if failure == "http" then "refused" else "dead", hello
+end
+
+-- Finds the serves on this computer. serve takes the first free control port, so the ports are probed in order, one
+-- at a time: the first port, each port after one that answered, and any port a serve answered on before. It stops at
+-- the serve for this experience (`gameId`, 0: never). With one serve running, Studio asks for HTTP permission once (its
+-- port), not once per port of the range. `knownOnly` (a remote is paired): only ports a serve answered on before, so
+-- a Studio that only ever used a remote never gets a permission prompt for this computer.
+function Control.discoverLocal(gameId: number, knownOnly: boolean?): { { port: Endpoint, hello: Hello } }
 	local known = knownPorts()
 	local found = {}
-	local previousAnswered = true
+	local previousAnswered = not knownOnly
 	for _, port in Control.PORTS do
 		if not previousAnswered and not known[port] then
 			continue
 		end
 		local ok, hello = Control.request(port, "GET", "/tt/hello")
-		previousAnswered = ok and type(hello) == "table" and hello.app == "typetorch-serve"
-		if previousAnswered then
+		previousAnswered = isServe(ok, hello) and not knownOnly
+		if isServe(ok, hello) then
 			rememberPort(known, port)
 			table.insert(found, { port = port, hello = hello })
-			if game.GameId ~= 0 and hello.universeId == game.GameId then
+			if gameId ~= 0 and hello.universeId == gameId then
 				break
 			end
 		end

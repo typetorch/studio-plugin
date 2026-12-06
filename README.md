@@ -38,10 +38,13 @@ The toolbar's **TypeTorch** button opens the dock widget (its icon follows the c
 - **Status**: waiting, connecting, synced, disconnected or paused; the attached project and its ports, the last sync.
   Once a sync drops it stays **Disconnected** (red dot) with how long ago, retrying by itself, until serve is back; each
   (re)connect rescans the hot assets and runs a quiet **Check** against that serve. **Reconnect** starts over (a full
-  resync); **Auto-connect: on/off** (per place); **Connect anyway** shows when the only serve found is for another
-  experience.
+  resync); **Auto-connect: on/off** (per place); **Connect anyway** shows when the only serve found isn't for this
+  place (another experience, a paired serve for another place, or any serve while the place isn't published): nothing
+  syncs from such a serve, and no hot asset job or Claude prompt goes to it, without that click.
 - **Server**: which serve this Studio uses (this computer's, or a paired remote). The pairing link box is always there:
-  paste a new link and **Pair** to switch, or **Use this computer's serve** to go back from a remote.
+  paste a new link and **Pair** to switch, or **Use this computer's serve** to go back from a remote. When the paired
+  serve can't be used here it says why: "The tunnel <url> isn't answering (serve was restarted or stopped)", or "That
+  serve is for <project> (experience X, place Y); this place is Z", with **Re-pair** (paste the new link).
 - **Playtest**: **Live playtest: on/off**. On, the playtest's server syncs code into the running game and the kernel
   (0.5.4+) reloads on changes, with no Stop + Play.
 - **Hot assets**: the hot assets marked in the place and what the last check found. **Add** marks the Explorer
@@ -92,6 +95,16 @@ The pairing lasts 30 days on the owner's side (`tt serve devices`, `tt serve unp
 goes back to the local serve (the pairing stays valid until the owner unpairs it). See the CLI's README ("A Studio on
 another machine").
 
+A pairing belongs to the experience its serve is for (saved with the serve's universeId and placeId, from 0.7.2), not
+to every place: Studio syncs from it only while its hello is for the open place (the same experience and, when the
+hello names one, the same place). Another place's Studio leaves it alone and keeps using this computer's serve; an
+unpublished place only offers it behind **Connect anyway**. This computer's serves are still looked for while a remote
+is paired (only on ports a serve answered on before, so no new HTTP permission prompt, unless the remote doesn't
+answer), and one for the open place wins over the remote. A quick tunnel's URL dies whenever `serve --remote`
+restarts: the Server card then says the tunnel isn't answering, the plugin asks it less and less often (up to once a
+minute), and **Re-pair** takes the owner's new link. A pairing saved by 0.7.1 or before (one for all places) moves to
+its serve's experience the first time it answers.
+
 ## Claude
 
 The toolbar's **Claude** button opens a chat with Claude Code on the machine that runs `tt serve --claude`
@@ -132,8 +145,8 @@ The control API's contract is `src/serve/protocol.ts` in typetorch/cli; the two 
 
 - `src/Main.server.luau`: the plugin script.
 - `src/TypeTorch/App.luau`: finds the server (`GET /tt/hello` on 34880-34887, one port at a time so Studio asks for HTTP
-  permission only for ports a serve uses: `Control.discover`), picks the one whose universeId matches
-  the place, runs Rojo's sync, reconnects, reports to the server. In a playtest's server it syncs into the running game
+  permission only for ports a serve uses: `Control.discoverLocal`, plus the paired remote: `Control.probe`), picks
+  the one for the place (`Match.luau`), runs Rojo's sync, reconnects, reports to the server. In a playtest's server it syncs into the running game
   and sets `ServerStorage.TypeTorchDev`'s `LiveReload` attribute, which makes the kernel (0.5.4+) reload on changes.
 - `src/TypeTorch/Agent.luau`: in every DataModel (edit, playtest server and client): runs the commands an agent sends
   through `typetorch studio` / `typetorch mcp` (long poll on `/tt/plugin/poll`), forwards Studio's Output, and in edit
@@ -153,6 +166,10 @@ The control API's contract is `src/serve/protocol.ts` in typetorch/cli; the two 
 - `src/TypeTorch/Panel.luau`, `Widgets.luau`: the dock widget, in the TypeTorch dev menu's look.
 - `src/TypeTorch/Claude.luau`: the Claude window (`/tt/claude/...` on serve, which talks to remote-claude).
 - `src/TypeTorch/StudioTools.luau`: Claude's game tools on the open place, for prompts from this chat (Edit only).
+- `src/TypeTorch/Match.luau`: which serve a Studio may use, as pure functions (no Roblox APIs): a hello against the open
+  place, the server to attach to, whether it may sync, which saved pairing a place considers, the remote's back-off
+  and the Server card's lines. `npm test` (`lune run tests/run`, [Lune](https://lune-org.github.io) 0.10) runs
+  `tests/match.spec.luau` and compiles every source file.
 - `src/TypeTorch/Control.luau`: the control API client (cli `src/serve/protocol.ts` is the contract): a local port, or
   a paired remote serve (its URL plus a device token; Rojo at `<url>/r/<token>`).
 - `vendor/rojo/`: Rojo's plugin core, unchanged except where marked.
