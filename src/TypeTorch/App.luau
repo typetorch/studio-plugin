@@ -466,6 +466,13 @@ local function loop()
 				lastHeartbeat = os.clock()
 				local server = state.server
 				local ok, hello = Control.request(server.port, "GET", "/tt/hello")
+				-- a hub's running projects (the panel) stay fresh while synced too
+				if state.mode == "edit" and refreshHubs() and not state.useLocal then
+					state.remoteCandidates = Match.candidates(state.pairings, game.GameId, game.PlaceId)
+				end
+				if Control.remote then
+					state.remoteSaved = savedAt(Control.remote.url)
+				end
 				-- a hub routes by place: if this place's serve stopped, it may answer with another serve
 				if
 					ok

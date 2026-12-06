@@ -523,9 +523,15 @@ function Match.select(
 		if kind == "match" or kind == "unpublished" then
 			return saved, detail, nil, false
 		end
-		if problem == nil then
-			problem = Match.describeRemote(saved.url, probe, detail, gameId, placeId, saved)
-			repair = problem ~= nil and Match.needsRepair(probe, saved)
+		-- the first pairing's line, except that a hub that answered (why it has nothing for this place) says more
+		-- than a dead tunnel or a refused token before it
+		local hubAnswered = saved.hub == true and ANSWERED[probe] == true
+		if problem == nil or (repair and hubAnswered) then
+			local line = Match.describeRemote(saved.url, probe, detail, gameId, placeId, saved)
+			if line then
+				problem = line
+				repair = Match.needsRepair(probe, saved)
+			end
 		end
 	end
 	return nil, nil, problem, repair
@@ -634,6 +640,9 @@ function Match.describeRemote(
 		return `This Studio isn't allowed to use this place ({where}) on {host}: on the owner's PC run \`typetorch serve devices grant {device} <project>\` (<project>: the game's typetorch.json name or {gameId}/{placeId}; the list replaces the device's grant, so name every project it keeps, or all).`
 	end
 	if probe == "notRunning" then
+		if gameId == 0 then
+			return `No serve running on {host} for the projects this Studio may use: start \`typetorch serve --remote\` in a game's repo on that PC (or publish this place).`
+		end
 		return `No serve running for this place ({where}) on {host}: start \`typetorch serve --remote\` in its repo on that PC.`
 	end
 	if probe == "ambiguous" then

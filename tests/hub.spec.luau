@@ -351,6 +351,30 @@ test("scenario: a dead hub tunnel is kept and flagged; another pairing for the p
 	eq(#Match.remove(list, HUB_URL), 1, "Forget drops only the hub pairing")
 end)
 
+test("scenario: after updating, a dead 0.7.2 pairing for the place doesn't hide the hub's 403", function()
+	local old = { url = "https://b-old", token = "o", universeId = EXP_B, placeId = B_PLACE, pairedAt = 9 }
+	local hub = Match.hubSaved(HUB_URL, "tok", hubInfo({ ref("A-lobby", EXP_A, LOBBY) }), { ref("A-lobby", EXP_A, LOBBY) }, 5)
+	local list = { old, hub }
+	local order = Match.candidates(list, EXP_B, B_PLACE)
+	eq(order[1].url, "https://b-old", "the dead pairing is asked first")
+	local hubs = { [HUB_URL] = fakeHub({ [`{EXP_B}/{B_PLACE}`] = hello(EXP_B, B_PLACE, 3, "B") }, { ref("A-lobby", EXP_A, LOBBY) }) }
+	local used, _, problem, repair = open(list, hubs, EXP_B, B_PLACE)
+	eq(used, nil)
+	contains(problem, "typetorch serve devices grant Alice#a1b2c3")
+	eq(repair, false)
+	-- with only dead pairings, the first one's line (and Re-pair) as before
+	local _, _, deadProblem, deadRepair = open({ old }, {}, EXP_B, B_PLACE)
+	contains(deadProblem, "isn't answering")
+	eq(deadRepair, true)
+end)
+
+test("describeRemote: an unpublished place with nothing running on the hub", function()
+	local saved = Match.hubSaved(HUB_URL, "tok", hubInfo({}), "all", 1)
+	local text = Match.describeRemote(HUB_URL, "notRunning", "x", 0, 0, saved)
+	contains(text, "No serve running on owner-pc.trycloudflare.com")
+	assert(not string.find(text :: string, "experience 0", 1, true), "no experience 0")
+end)
+
 test("scenario: re-pairing the same hub replaces its pairing; a per-place pairing never evicts it", function()
 	local hub = Match.hubSaved(HUB_URL, "tok", hubInfo({}), "all", 1)
 	local list = Match.upsert({}, hub)
