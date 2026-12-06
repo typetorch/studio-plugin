@@ -39,8 +39,9 @@ The toolbar's **TypeTorch** button opens the dock widget (its icon follows the c
   Once a sync drops it stays **Disconnected** (red dot) with how long ago, retrying by itself, until serve is back; each
   (re)connect rescans the hot assets and runs a quiet **Check** against that serve. **Reconnect** starts over (a full
   resync); **Auto-connect: on/off** (per place); **Connect anyway** shows when the only serve found isn't for this
-  place (another experience, a paired serve for another place, or any serve while the place isn't published): nothing
-  syncs from such a serve, and no hot asset job or Claude prompt goes to it, without that click.
+  place (this computer's serve for another experience, or any serve while the place isn't published): nothing syncs
+  from such a serve, and no hot asset job or Claude prompt goes to it, without that click. A paired serve for another
+  experience or place is never offered: re-pair, or use this computer's serve.
 - **Server**: which serve this Studio uses (this computer's, or a paired remote). The pairing link box is always there:
   paste a new link and **Pair** to switch, or **Use this computer's serve** to go back from a remote. When the paired
   serve can't be used here it says why: "The tunnel <url> isn't answering (serve was restarted or stopped)", or "That
@@ -99,8 +100,8 @@ A pairing belongs to the experience its serve is for (saved with the serve's uni
 to every place: Studio syncs from it only while its hello is for the open place (the same experience and, when the
 hello names one, the same place). Another place's Studio leaves it alone and keeps using this computer's serve; an
 unpublished place only offers it behind **Connect anyway**. This computer's serves are still looked for while a remote
-is paired (only on ports a serve answered on before, so no new HTTP permission prompt, unless the remote doesn't
-answer), and one for the open place wins over the remote. A quick tunnel's URL dies whenever `serve --remote`
+is paired (only on ports a serve answered on before while the remote answers for this place, so no new HTTP
+permission prompt; the whole range otherwise), and one for the open place wins over the remote. A quick tunnel's URL dies whenever `serve --remote`
 restarts: the Server card then says the tunnel isn't answering, the plugin asks it less and less often (up to once a
 minute), and **Re-pair** takes the owner's new link. A pairing saved by 0.7.1 or before (one for all places) moves to
 its serve's experience the first time it answers.

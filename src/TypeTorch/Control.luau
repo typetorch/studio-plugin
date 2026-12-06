@@ -275,10 +275,10 @@ end
 
 -- Finds the serves on this computer. serve takes the first free control port, so the ports are probed in order, one
 -- at a time: the first port, each port after one that answered, and any port a serve answered on before. It stops at
--- the serve for this experience (`gameId`, 0: never). With one serve running, Studio asks for HTTP permission once (its
--- port), not once per port of the range. `knownOnly` (a remote is paired): only ports a serve answered on before, so
--- a Studio that only ever used a remote never gets a permission prompt for this computer.
-function Control.discoverLocal(gameId: number, knownOnly: boolean?): { { port: Endpoint, hello: Hello } }
+-- the serve for this very place (`gameId` and `placeId`; an unpublished place, 0: never). With one serve running,
+-- Studio asks for HTTP permission once (its port), not once per port of the range. `knownOnly` (a remote answers for
+-- this place): only ports a serve answered on before, so a Studio that only uses a remote gets no new permission prompt.
+function Control.discoverLocal(gameId: number, placeId: number, knownOnly: boolean?): { { port: Endpoint, hello: Hello } }
 	local known = knownPorts()
 	local found = {}
 	local previousAnswered = not knownOnly
@@ -291,7 +291,8 @@ function Control.discoverLocal(gameId: number, knownOnly: boolean?): { { port: E
 		if isServe(ok, hello) then
 			rememberPort(known, port)
 			table.insert(found, { port = port, hello = hello })
-			if gameId ~= 0 and hello.universeId == gameId then
+			local helloPlace = if type(hello.placeId) == "number" and hello.placeId > 0 then hello.placeId else nil
+			if gameId ~= 0 and hello.universeId == gameId and (helloPlace == nil or helloPlace == placeId) then
 				break
 			end
 		end

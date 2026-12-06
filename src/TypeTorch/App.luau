@@ -71,11 +71,12 @@ local state = {
 	-- Hot asset jobs and the Claude window go only to an allowed server.
 	serverKind = nil :: string?,
 	serverAllowed = false,
-	-- The paired remote this place considers (Match.pickSaved) and the setting it's saved under.
+	-- The paired remote this place considers (Match.pickSaved), where it came from and the setting it's saved under.
 	remoteSaved = nil,
+	remoteSource = nil :: string?,
 	remoteSetting = nil :: string?,
-	-- The remote's last answer ({ probe, detail } from Control.probe), the tries in a row that gave no match, and when
-	-- (os.clock) to ask it again: a dead tunnel is asked less and less often (Match.remoteDelay).
+	-- The remote's last answer ({ probe, detail } from Control.probe), the tries in a row that got no serve, and when
+	-- (os.clock) to ask it again: a dead tunnel is asked less and less often (Match.afterProbe).
 	remoteLast = nil,
 	remoteFailures = 0,
 	remoteNextAt = 0,
@@ -115,6 +116,7 @@ local state = {
 
 local panel
 local createUi: (Plugin) -> ()
+local loadRemote: () -> ()
 local checkAssets: () -> ()
 
 local function settingKey(): string
@@ -237,19 +239,22 @@ local function rememberRemote(hello)
 		return
 	end
 	local universeId = if type(hello.universeId) == "number" and hello.universeId > 0 then hello.universeId else nil
-	local older = key == REMOTE_SETTING or key == REMOTE_LOCAL_SETTING
-	if older and universeId then
-		local target = remoteKey(universeId)
-		if plugin:GetSetting(target) == nil then
-			local filled = Match.fillSaved(saved, hello)
-			plugin:SetSetting(target, filled)
-			plugin:SetSetting(key, nil)
-			if plugin:GetSetting(REMOTE_LAST_SETTING) == nil then
-				plugin:SetSetting(REMOTE_LAST_SETTING, universeId)
-			end
-			state.remoteSaved = filled
-			state.remoteSetting = target
+	local taken = universeId ~= nil and plugin:GetSetting(remoteKey(universeId)) ~= nil
+	local target = Match.adoptTo(state.remoteSource, hello, taken)
+	if target then
+		plugin:SetSetting(remoteKey(target), (Match.fillSaved(saved, hello)))
+		plugin:SetSetting(key, nil)
+		if plugin:GetSetting(REMOTE_LAST_SETTING) == nil then
+			plugin:SetSetting(REMOTE_LAST_SETTING, target)
 		end
+		if target ~= game.GameId and game.GameId ~= 0 then
+			-- another experience's: kept for it, and this place goes back to what it has of its own
+			state.remoteMessage = `The pairing with {saved.url} is for {hello.project} (experience {target}): kept for that experience`
+		end
+		loadRemote()
+		return
+	end
+	if state.remoteSource == "legacy" or state.remoteSource == "unpublished" then
 		return
 	end
 	-- Only a hello that matches this place fills an entry in (an unpublished place never does).
@@ -269,7 +274,11 @@ local function discover(): { Server }
 	local remote = Control.remote
 	local found: { Server } = {}
 	local function addLocal()
-		for _, server in Control.discoverLocal(game.GameId, remote ~= nil and state.remoteFailures == 0) do
+		-- known ports only while the remote answers for this place
+		local remoteServes = state.remoteLast ~= nil
+			and state.remoteLast.probe == "ok"
+			and Match.classify(state.remoteLast.detail, game.GameId, game.PlaceId, true) == "match"
+		for _, server in Control.discoverLocal(game.GameId, game.PlaceId, remote ~= nil and remoteServes) do
 			table.insert(found, { port = server.port, hello = server.hello, remote = false })
 		end
 	end
@@ -283,17 +292,26 @@ local function discover(): { Server }
 		last = { probe = probe, detail = detail }
 		state.remoteLast = last
 		local matched = probe == "ok" and Match.classify(detail, game.GameId, game.PlaceId, true) == "match"
-		if matched then
-			state.remoteFailures = 0
-			state.remoteNextAt = 0
-		else
-			state.remoteFailures += 1
-			state.remoteNextAt = os.clock() + Match.remoteDelay(state.remoteFailures)
-		end
+		local failures, delay = Match.afterProbe(probe, matched, state.remoteFailures)
+		state.remoteFailures = failures
+		state.remoteNextAt = os.clock() + delay
+		state.remoteStatus = Match.describeRemote(remote.url, probe, detail, game.GameId, game.PlaceId) or ""
 		if probe == "ok" and state.mode == "edit" then
 			rememberRemote(detail)
 		end
-		state.remoteStatus = Match.describeRemote(remote.url, probe, detail, game.GameId, game.PlaceId) or ""
+		if Control.remote ~= remote then
+			-- rememberRemote moved the pairing to its experience's key and loaded this place's pairing again
+			if Control.remote == nil or Control.remote.url ~= remote.url then
+				-- another experience's: not this place's any more
+				addLocal()
+				return found
+			end
+			remote = Control.remote
+			state.remoteLast = last
+			state.remoteFailures = failures
+			state.remoteNextAt = os.clock() + delay
+			state.remoteStatus = Match.describeRemote(remote.url, probe, detail, game.GameId, game.PlaceId) or ""
+		end
 	end
 	addLocal()
 	if last.probe == "ok" then
@@ -442,7 +460,6 @@ local function loop()
 					"confirm",
 					if kind == "unpublished"
 						then `This place isn't published. Sync {server.hello.project}{from} into it?`
-						elseif kind == "otherPlace" then `{server.hello.project}{from} is for place {server.hello.placeId}, this place is {game.PlaceId}`
 						else `{server.hello.project}{from} is for experience {server.hello.universeId}, this place is {game.GameId}`
 				)
 				report()
@@ -697,7 +714,7 @@ end
 
 -- Picks the pairing this place considers (Match.pickSaved): its experience's, else an older shared one; an
 -- unpublished place the last one made (only ever behind "Connect anyway").
-local function loadRemote()
+loadRemote = function()
 	local plugin = state.plugin
 	local saved, source = nil, nil
 	local last = plugin and plugin:GetSetting(REMOTE_LAST_SETTING)
@@ -711,6 +728,7 @@ local function loadRemote()
 		}, game.GameId)
 	end
 	state.remoteSaved = saved
+	state.remoteSource = source
 	state.remoteSetting = if source == "experience"
 		then remoteKey(game.GameId)
 		elseif source == "last" and lastId then remoteKey(lastId)
@@ -788,10 +806,11 @@ end
 -- Back to the local serve (the pairing stays valid on the owner's side until they unpair it).
 function App.forgetRemote()
 	local key = state.remoteSetting
-	if key and game.GameId == 0 and string.match(key, "^TypeTorch_remote_%d+$") then
+	local action = Match.forgetAction(state.remoteSource, game.GameId)
+	if action == "forgetLast" then
 		-- an unpublished place only stops offering the last pairing: its experience keeps it
 		state.plugin:SetSetting(REMOTE_LAST_SETTING, nil)
-	elseif key then
+	elseif action == "delete" and key then
 		state.plugin:SetSetting(key, nil)
 	end
 	state.remoteMessage = "Using the typetorch serve on this computer"

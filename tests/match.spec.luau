@@ -87,19 +87,33 @@ test("choose: a matching remote when no local serve matches", function()
 	eq(kind, "match")
 end)
 
-test("choose: a remote for another experience is only offered, never a match", function()
+test("choose: a remote for another experience isn't even offered", function()
 	local remoteOne = { port = REMOTE, hello = hello(999, 5), remote = true }
 	local server, kind = Match.choose({ remoteOne }, GAME, PLACE)
-	eq(server, remoteOne, "server")
-	eq(kind, "otherExperience")
-	eq(Match.maySync(kind, false, false, true), false, "maySync")
+	eq(server, nil, "server")
+	eq(kind, nil, "kind")
+	eq(Match.choose({ remoteOne }, GAME, PLACE, true), nil, "not with an agent's anyway either")
 end)
 
-test("choose: a remote for another place of the experience is offered as otherPlace", function()
+test("choose: a remote for another place of the experience isn't offered", function()
 	local remoteOne = { port = REMOTE, hello = hello(GAME, 333), remote = true }
-	local _, kind = Match.choose({ remoteOne }, GAME, PLACE)
-	eq(kind, "otherPlace")
-	eq(Match.maySync(kind, false, true, true), false, "maySync even with an agent's anyway")
+	eq(Match.choose({ remoteOne }, GAME, PLACE), nil)
+end)
+
+test("choose: a remote exactly for this place wins over a local serve for another place", function()
+	local otherPlace = { port = 34880, hello = hello(GAME, 333), remote = false }
+	local remoteOne = { port = REMOTE, hello = hello(GAME, PLACE), remote = true }
+	eq(Match.choose({ otherPlace, remoteOne }, GAME, PLACE), remoteOne)
+	-- without the remote, the other place's local serve still syncs (local serves match on the experience)
+	eq(Match.choose({ otherPlace }, GAME, PLACE), otherPlace)
+end)
+
+test("isExact: this place, or a hello that names none", function()
+	eq(Match.isExact(hello(GAME, PLACE), GAME, PLACE), true)
+	eq(Match.isExact(hello(GAME, 0), GAME, PLACE), true)
+	eq(Match.isExact(hello(GAME, 333), GAME, PLACE), false)
+	eq(Match.isExact(hello(999, PLACE), GAME, PLACE), false)
+	eq(Match.isExact(hello(GAME, PLACE), 0, 0), false)
 end)
 
 test("choose: a non-matching local serve is offered before a remote", function()
@@ -138,7 +152,9 @@ test("maySync: a match syncs, anything else needs acceptance", function()
 	eq(Match.maySync("match", false, false, true), true)
 	eq(Match.maySync("otherExperience", false, false, false), false)
 	eq(Match.maySync("otherExperience", true, false, false), true, "accepted local")
-	eq(Match.maySync("otherExperience", true, false, true), true, "accepted remote")
+	eq(Match.maySync("otherExperience", true, false, true), false, "a remote for another experience, even accepted")
+	eq(Match.maySync("otherPlace", true, false, true), false, "a remote for another place, even accepted")
+	eq(Match.maySync("unpublished", true, false, true), true, "an accepted remote in an unpublished place")
 	eq(Match.maySync(nil, true, true, false), false, "no server")
 end)
 
@@ -248,6 +264,38 @@ test("remoteDelay: backs off to a minute", function()
 	eq(Match.remoteDelay(50), 60)
 end)
 
+test("afterProbe: only no answer backs off", function()
+	eq(select(1, Match.afterProbe("dead", false, 0)), 1)
+	eq(select(2, Match.afterProbe("dead", false, 0)), 2)
+	eq(select(2, Match.afterProbe("dead", false, 3)), 16)
+	eq(select(2, Match.afterProbe("refused", false, 10)), 60)
+	local failures, delay = Match.afterProbe("ok", true, 5)
+	eq(failures, 0, "a match resets")
+	eq(delay, 0, "and is asked every probe")
+	local f2, d2 = Match.afterProbe("ok", false, 5)
+	eq(f2, 0, "another place's serve isn't a failure")
+	eq(d2, Match.REMOTE_RECHECK, "but is asked less often")
+end)
+
+test("adoptTo: an older pairing moves to the experience its serve names", function()
+	eq(Match.adoptTo("legacy", hello(999, 5), false), 999)
+	eq(Match.adoptTo("unpublished", hello(GAME, PLACE), false), GAME)
+	eq(Match.adoptTo("legacy", hello(999, 5), true), nil, "that experience has a pairing already")
+	eq(Match.adoptTo("legacy", hello(0, 0), false), nil, "a hello without an experience")
+	eq(Match.adoptTo("experience", hello(GAME, PLACE), false), nil, "already per experience")
+	eq(Match.adoptTo("last", hello(GAME, PLACE), false), nil)
+	eq(Match.adoptTo(nil, hello(GAME, PLACE), false), nil)
+end)
+
+test("forgetAction: an unpublished place never deletes an experience's pairing", function()
+	eq(Match.forgetAction("last", 0), "forgetLast")
+	eq(Match.forgetAction("experience", GAME), "delete")
+	eq(Match.forgetAction("legacy", GAME), "delete")
+	eq(Match.forgetAction("legacy", 0), "delete")
+	eq(Match.forgetAction("unpublished", 0), "delete")
+	eq(Match.forgetAction(nil, GAME), nil, "nothing this place considers")
+end)
+
 test("describeRemote: a dead tunnel says so plainly", function()
 	local text = Match.describeRemote(REMOTE.url, "dead", "HttpError: ConnectFail", GAME, PLACE)
 	contains(text, "The tunnel https://old-name.trycloudflare.com isn't answering (serve was restarted or stopped)")
@@ -287,9 +335,27 @@ test("scenario: a new place of another experience with the old shared pairing sa
 	local server, kind = Match.choose({ localOne, remoteOne }, GAME, PLACE)
 	eq(server, localOne, "this computer's serve for the new place")
 	eq(kind, "match")
-	local onlyRemote, remoteKind = Match.choose({ remoteOne }, GAME, PLACE)
-	eq(onlyRemote, remoteOne, "offered")
-	eq(Match.maySync(remoteKind, false, false, true), false, "never synced by itself")
+	eq(Match.choose({ remoteOne }, GAME, PLACE), nil, "never offered, never synced")
+	-- once it answers, it moves to the older experience's key and this place stops considering it
+	local target = Match.adoptTo("legacy", remoteOne.hello, false)
+	eq(target, 999, "moved to its experience")
+	local moved = Match.fillSaved({ url = REMOTE.url, token = "t" }, remoteOne.hello)
+	eq(Match.pickSaved({ last = moved }, GAME), nil, "not this place's")
+	-- and "Use this computer's serve" in the new place has nothing of the older one's to delete
+	eq(Match.forgetAction(select(2, Match.pickSaved({ last = moved }, GAME)), GAME), nil)
+end)
+
+test("scenario: the older place's tunnel died (serve --remote restarted)", function()
+	local text = Match.describeRemote(REMOTE.url, "dead", "HTTP 530", GAME, PLACE)
+	contains(text, "isn't answering")
+	local failures, delay = 0, 0
+	for _ = 1, 10 do
+		failures, delay = Match.afterProbe("dead", false, failures)
+	end
+	eq(delay, Match.REMOTE_RETRY_MAX, "asked once a minute at most")
+	-- this computer's serve for the place still wins
+	local localOne = { port = 34880, hello = hello(GAME, PLACE), remote = false }
+	eq(Match.choose({ localOne }, GAME, PLACE), localOne)
 end)
 
 test("scenario: a new unpublished place with a pairing saved", function()
