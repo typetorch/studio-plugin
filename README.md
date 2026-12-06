@@ -43,7 +43,8 @@ The toolbar's **TypeTorch** button opens the dock widget (its icon follows the c
   from such a serve, and no hot asset job or Claude prompt goes to it, without that click. A paired serve for another
   experience or place is never offered: re-pair, or use this computer's serve.
 - **Server**: which serve this Studio uses (this computer's, or a paired remote). The pairing link box is always there:
-  paste a new link and **Pair** to switch, or **Use this computer's serve** to go back from a remote. When the paired
+  paste a new link and **Pair** to switch, or **Use this computer's serve** to go back from a remote; **Forget pairing**
+  deletes this place's pairing (every pairing is kept until then, one per place). When the paired
   serve can't be used here it says why: "The tunnel <url> isn't answering (serve was restarted or stopped)", or "That
   serve is for <project> (experience X, place Y); this place is Z", with **Re-pair** (paste the new link).
 - **Playtest**: **Live playtest: on/off**. On, the playtest's server syncs code into the running game and the kernel
@@ -93,18 +94,23 @@ last `#`, sends the code with your Roblox user id and name to `<url>/tt/pair`, a
 in its settings; a bare code without a URL pairs with a `serve --remote` on this machine (`http://localhost:34890`).
 Studio then syncs from that serve (code read-only, Rojo at `<url>/r/<token>`) and the Hot assets buttons run there.
 The pairing lasts 30 days on the owner's side (`tt serve devices`, `tt serve unpair`). **Use this computer's serve**
-goes back to the local serve (the pairing stays valid until the owner unpairs it). See the CLI's README ("A Studio on
+switches this place to the local serve (the pairing stays saved, and valid until the owner unpairs it). See the CLI's README ("A Studio on
 another machine").
 
-A pairing belongs to the experience its serve is for (saved with the serve's universeId and placeId, from 0.7.2), not
-to every place: Studio syncs from it only while its hello is for the open place (the same experience and, when the
-hello names one, the same place). Another place's Studio leaves it alone and keeps using this computer's serve; an
-unpublished place only offers it behind **Connect anyway**. This computer's serves are still looked for while a remote
-is paired (only on ports a serve answered on before while the remote answers for this place, so no new HTTP
-permission prompt; the whole range otherwise), and one for the open place wins over the remote. A quick tunnel's URL dies whenever `serve --remote`
-restarts: the Server card then says the tunnel isn't answering, the plugin asks it less and less often (up to once a
-minute), and **Re-pair** takes the owner's new link. A pairing saved by 0.7.1 or before (one for all places) moves to
-its serve's experience the first time it answers.
+The plugin keeps every pairing it makes, one per place (from 0.7.2), in one list in its settings, until **Forget
+pairing**: each with the universeId and placeId its serve said it serves. Pairing a new place never touches another
+place's pairing, so switching between places (several experiences, or a lobby and a match place of one) never asks to
+pair again. Opening a place asks its pairings in order: the one made for this place, then the experience's other
+pairings (a serve may serve several places: it is used when its hello says it serves this one), and Studio syncs from
+the first whose hello is for the open place (the same experience and, when the hello names one, the same place). A
+pairing for another experience is never asked; one for another place is named, not used. An unpublished place only
+offers the newest pairing that answers, behind **Connect anyway**. This computer's serves are still looked for (only
+on ports a serve answered on before while a pairing answers for this place, so no new HTTP permission prompt; the
+whole range otherwise), and one for the open place wins. **Use this computer's serve** switches this place to the
+local serve and keeps its pairing (**Use the paired serve** goes back). A quick tunnel's URL dies whenever `serve
+--remote` restarts: the pairing is kept, the Server card says the tunnel isn't answering, the plugin asks it less and
+less often (up to once a minute), and **Re-pair** with the owner's new link replaces only that place's pairing. The
+pairing 0.7.1 kept for all places moves into the list, and learns its place the first time its serve answers.
 
 ## Claude
 
@@ -168,8 +174,8 @@ The control API's contract is `src/serve/protocol.ts` in typetorch/cli; the two 
 - `src/TypeTorch/Claude.luau`: the Claude window (`/tt/claude/...` on serve, which talks to remote-claude).
 - `src/TypeTorch/StudioTools.luau`: Claude's game tools on the open place, for prompts from this chat (Edit only).
 - `src/TypeTorch/Match.luau`: which serve a Studio may use, as pure functions (no Roblox APIs): a hello against the open
-  place, the server to attach to, whether it may sync, which saved pairing a place considers, the remote's back-off
-  and the Server card's lines. `npm test` (`lune run tests/run`, [Lune](https://lune-org.github.io) 0.10) runs
+  place, the server to attach to, whether it may sync, the pairing store (one entry per place: upsert, forget, migrate,
+  learn), which pairings a place asks and which one it uses, the remote's back-off and the Server card's lines. `npm test` (`lune run tests/run`, [Lune](https://lune-org.github.io) 0.10) runs
   `tests/match.spec.luau` and compiles every source file.
 - `src/TypeTorch/Control.luau`: the control API client (cli `src/serve/protocol.ts` is the contract): a local port, or
   a paired remote serve (its URL plus a device token; Rojo at `<url>/r/<token>`).

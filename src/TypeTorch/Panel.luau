@@ -128,7 +128,13 @@ function Panel.new(plugin: Plugin, actions, version: string)
 		self.remoteLink:CaptureFocus()
 	end)
 	self.localButton = Widgets.button(remoteButtons, "Use this computer's serve", function()
-		actions.forgetRemote()
+		actions.useLocal(true)
+	end)
+	self.pairedButton = Widgets.button(remoteButtons, "Use the paired serve", function()
+		actions.useLocal(false)
+	end)
+	self.forgetButton = Widgets.button(remoteButtons, "Forget pairing", function()
+		actions.forgetPairing()
 	end)
 	self.remoteHint = Widgets.line(remoteCard, "", 14, COLORS.dim)
 	self.remoteMessage = Widgets.line(remoteCard, "", 14, COLORS.dim)
@@ -292,7 +298,14 @@ function Panel:render(state)
 	self.remoteHint.Text = if remote
 		then "Paste a new link from `typetorch serve pair --url` to switch, or go back to this computer's serve."
 		else "To use someone else's serve, paste the link from `typetorch serve pair --url`."
+	local saved = state.pairings and #state.pairings or 0
+	if saved > 0 then
+		-- every pairing stays saved, one per place: opening a place picks the one whose serve serves it
+		self.remoteHint.Text ..= ` {saved} pairing{if saved == 1 then "" else "s"} saved (one per place).`
+	end
 	self.localButton.Visible = remote ~= nil
+	self.pairedButton.Visible = state.useLocal == true
+	self.forgetButton.Visible = remote ~= nil
 	-- A pairing code works once: empty the box when the server switches (kept after a failed pair, to fix it).
 	local remoteUrl = if remote then remote.url else ""
 	if self.shownRemote ~= nil and self.shownRemote ~= remoteUrl then

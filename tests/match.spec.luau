@@ -211,41 +211,6 @@ test("fillSaved: a hello without ids fills nothing", function()
 	eq(changed, true, "project from the hello") -- hello() defaults the project name
 end)
 
-test("pickSaved: a published place takes its experience's pairing", function()
-	local mine = { url = "https://mine", token = "a", universeId = GAME }
-	local legacy = { url = "https://legacy", token = "b" }
-	local saved, source = Match.pickSaved({ experience = mine, legacy = legacy }, GAME)
-	assert(saved, "picked")
-	eq(saved.url, "https://mine")
-	eq(source, "experience")
-end)
-
-test("pickSaved: the old shared pairing only when it doesn't say it's another experience's", function()
-	local legacy = { url = "https://legacy", token = "b" }
-	local saved, source = Match.pickSaved({ legacy = legacy }, GAME)
-	assert(saved, "picked")
-	eq(source, "legacy")
-	local foreign = { url = "https://legacy", token = "b", universeId = 999 }
-	eq(Match.pickSaved({ legacy = foreign }, GAME), nil, "another experience's")
-	eq(Match.pickSaved({ unpublished = foreign }, GAME), nil, "another experience's (local key)")
-end)
-
-test("pickSaved: an unpublished place offers the last pairing, else an older one", function()
-	local last = { url = "https://last", token = "a", universeId = GAME }
-	local legacy = { url = "https://legacy", token = "b" }
-	local saved, source = Match.pickSaved({ last = last, legacy = legacy }, 0)
-	assert(saved, "picked")
-	eq(source, "last")
-	local _, olderSource = Match.pickSaved({ legacy = legacy }, 0)
-	eq(olderSource, "legacy")
-	eq(Match.pickSaved({}, 0), nil, "nothing saved")
-end)
-
-test("pickSaved: the last pairing is never used by a published place of another experience", function()
-	local last = { url = "https://last", token = "a", universeId = 999 }
-	eq(Match.pickSaved({ last = last }, GAME), nil)
-end)
-
 test("savedFits", function()
 	eq(Match.savedFits({ url = "u", token = "t" }, GAME), true)
 	eq(Match.savedFits({ url = "u", token = "t", universeId = GAME }, GAME), true)
@@ -275,25 +240,6 @@ test("afterProbe: only no answer backs off", function()
 	local f2, d2 = Match.afterProbe("ok", false, 5)
 	eq(f2, 0, "another place's serve isn't a failure")
 	eq(d2, Match.REMOTE_RECHECK, "but is asked less often")
-end)
-
-test("adoptTo: an older pairing moves to the experience its serve names", function()
-	eq(Match.adoptTo("legacy", hello(999, 5), false), 999)
-	eq(Match.adoptTo("unpublished", hello(GAME, PLACE), false), GAME)
-	eq(Match.adoptTo("legacy", hello(999, 5), true), nil, "that experience has a pairing already")
-	eq(Match.adoptTo("legacy", hello(0, 0), false), nil, "a hello without an experience")
-	eq(Match.adoptTo("experience", hello(GAME, PLACE), false), nil, "already per experience")
-	eq(Match.adoptTo("last", hello(GAME, PLACE), false), nil)
-	eq(Match.adoptTo(nil, hello(GAME, PLACE), false), nil)
-end)
-
-test("forgetAction: an unpublished place never deletes an experience's pairing", function()
-	eq(Match.forgetAction("last", 0), "forgetLast")
-	eq(Match.forgetAction("experience", GAME), "delete")
-	eq(Match.forgetAction("legacy", GAME), "delete")
-	eq(Match.forgetAction("legacy", 0), "delete")
-	eq(Match.forgetAction("unpublished", 0), "delete")
-	eq(Match.forgetAction(nil, GAME), nil, "nothing this place considers")
 end)
 
 test("describeRemote: a dead tunnel says so plainly", function()
@@ -326,25 +272,6 @@ end)
 
 -- the owner's report: a new place must not sync from the older place's tunnel
 
-test("scenario: a new place of another experience with the old shared pairing saved", function()
-	-- 0.7.1 saved one pairing for all places; it answers as the older experience's serve
-	local saved = Match.pickSaved({ legacy = { url = REMOTE.url, token = "t" } }, GAME)
-	assert(saved, "the old pairing is considered (it doesn't say whose it is yet)")
-	local remoteOne = { port = REMOTE, hello = hello(999, 5, 1, "Older"), remote = true }
-	local localOne = { port = 34880, hello = hello(GAME, PLACE, 2, "New"), remote = false }
-	local server, kind = Match.choose({ localOne, remoteOne }, GAME, PLACE)
-	eq(server, localOne, "this computer's serve for the new place")
-	eq(kind, "match")
-	eq(Match.choose({ remoteOne }, GAME, PLACE), nil, "never offered, never synced")
-	-- once it answers, it moves to the older experience's key and this place stops considering it
-	local target = Match.adoptTo("legacy", remoteOne.hello, false)
-	eq(target, 999, "moved to its experience")
-	local moved = Match.fillSaved({ url = REMOTE.url, token = "t" }, remoteOne.hello)
-	eq(Match.pickSaved({ last = moved }, GAME), nil, "not this place's")
-	-- and "Use this computer's serve" in the new place has nothing of the older one's to delete
-	eq(Match.forgetAction(select(2, Match.pickSaved({ last = moved }, GAME)), GAME), nil)
-end)
-
 test("scenario: the older place's tunnel died (serve --remote restarted)", function()
 	local text = Match.describeRemote(REMOTE.url, "dead", "HTTP 530", GAME, PLACE)
 	contains(text, "isn't answering")
@@ -358,13 +285,231 @@ test("scenario: the older place's tunnel died (serve --remote restarted)", funct
 	eq(Match.choose({ localOne }, GAME, PLACE), localOne)
 end)
 
-test("scenario: a new unpublished place with a pairing saved", function()
-	local saved, source = Match.pickSaved({ last = { url = REMOTE.url, token = "t", universeId = 999 } }, 0)
-	assert(saved, "offered")
-	eq(source, "last")
-	local remoteOne = { port = REMOTE, hello = hello(999, 5), remote = true }
+
+-- the pairing store: every pairing, one per place, until Forget
+
+-- A fake world: tunnel url -> the hello its serve answers, or "dead".
+local function world(serves: { [string]: any })
+	return function(saved): (string, any)
+		local answer = serves[saved.url]
+		if answer == nil or answer == "dead" then
+			return "dead", "HTTP 530"
+		end
+		return "ok", answer
+	end
+end
+
+-- What the plugin does on opening a place: the candidates, then the first that serves it (App's discover).
+local function open(list, serves, gameId: number, placeId: number)
+	return Match.select(Match.candidates(list, gameId, placeId), world(serves), gameId, placeId)
+end
+
+-- Pairing in Studio: the serve's hello right after pairing decides the entry (App.pairRemote).
+local function pair(list, url: string, serves, at: number)
+	local saved = { url = url, token = "tok-" .. url }
+	local answer = serves[url]
+	if answer and answer ~= "dead" then
+		saved = Match.fillSaved(saved, answer)
+	end
+	saved.pairedAt = at
+	return Match.upsert(list, saved)
+end
+
+local EXP_A, LOBBY, MATCH = 100, 101, 102
+local EXP_B, B_PLACE = 200, 201
+local EXP_C, C_PLACE = 300, 301
+
+test("parsePairings: keeps valid entries and pairedAt", function()
+	local list = Match.parsePairings({ { url = "u", token = "t", pairedAt = 5 }, { url = 3 }, "x" })
+	eq(#list, 1)
+	eq(list[1].pairedAt, 5)
+	eq(#Match.parsePairings(nil), 0)
+end)
+
+test("upsert: pairing a place replaces only that place's entry", function()
+	local a = { url = "https://a", token = "1", universeId = EXP_A, placeId = LOBBY }
+	local b = { url = "https://b", token = "2", universeId = EXP_B, placeId = B_PLACE }
+	local m = { url = "https://m", token = "3", universeId = EXP_A, placeId = MATCH }
+	local list = Match.upsert(Match.upsert(Match.upsert({}, a), b), m)
+	eq(#list, 3, "three places, three pairings")
+	local again = { url = "https://a2", token = "4", universeId = EXP_A, placeId = LOBBY }
+	list = Match.upsert(list, again)
+	eq(#list, 3, "re-pairing the lobby replaces only the lobby's")
+	local urls = {}
+	for _, item in list do
+		urls[item.url] = true
+	end
+	eq(urls["https://a2"], true)
+	eq(urls["https://a"], nil, "old lobby entry replaced")
+	eq(urls["https://b"], true, "other experience kept")
+	eq(urls["https://m"], true, "other place of the experience kept")
+end)
+
+test("upsert: an entry that doesn't know its place yet is added, never replaces another place's", function()
+	local a = { url = "https://a", token = "1", universeId = EXP_A, placeId = LOBBY }
+	local list = Match.upsert({ a }, { url = "https://new", token = "2" })
+	eq(#list, 2)
+end)
+
+test("remove: Forget drops only that pairing", function()
+	local list = {
+		{ url = "https://a", token = "1" },
+		{ url = "https://b", token = "2" },
+	}
+	local left = Match.remove(list, "https://a")
+	eq(#left, 1)
+	eq(left[1].url, "https://b")
+	eq(#list, 2, "the input list is unchanged")
+end)
+
+test("candidates: this place's first, then its experience's, then unknown; never another experience's", function()
+	local list = {
+		{ url = "https://b", token = "", universeId = EXP_B, placeId = B_PLACE, pairedAt = 9 },
+		{ url = "https://unknown", token = "", pairedAt = 0 },
+		{ url = "https://match", token = "", universeId = EXP_A, placeId = MATCH, pairedAt = 8 },
+		{ url = "https://lobby", token = "", universeId = EXP_A, placeId = LOBBY, pairedAt = 1 },
+	}
+	local order = Match.candidates(list, EXP_A, LOBBY)
+	eq(#order, 3)
+	eq(order[1].url, "https://lobby")
+	eq(order[2].url, "https://match")
+	eq(order[3].url, "https://unknown")
+	local unpublished = Match.candidates(list, 0, 0)
+	eq(unpublished[1].url, "https://b", "newest first")
+	eq(#unpublished, 3, "at most three")
+end)
+
+test("select: a serve of the experience that says it serves this place is used", function()
+	-- one serve for the whole experience, paired from the lobby; the match place uses it too
+	local list = { { url = "https://one", token = "", universeId = EXP_A, placeId = LOBBY } }
+	local serves = { ["https://one"] = hello(EXP_A, 0, 1, "A") } -- names no place: serves them all
+	local saved = open(list, serves, EXP_A, MATCH)
+	assert(saved, "used")
+	eq(saved.url, "https://one")
+end)
+
+test("select: another place's serve of the experience isn't used, and says whose it is", function()
+	local list = { { url = "https://lobby", token = "", universeId = EXP_A, placeId = LOBBY } }
+	local serves = { ["https://lobby"] = hello(EXP_A, LOBBY, 1, "Lobby") }
+	local saved, _, problem = open(list, serves, EXP_A, MATCH)
+	eq(saved, nil)
+	contains(problem, "That serve is for Lobby (experience 100, place 101)")
+end)
+
+test("select: a dead pairing is kept and named; another pairing that serves the place is still used", function()
+	local list = {
+		{ url = "https://dead", token = "", universeId = EXP_A, placeId = MATCH, pairedAt = 2 },
+		{ url = "https://all", token = "", universeId = EXP_A, placeId = LOBBY, pairedAt = 1 },
+	}
+	local serves = { ["https://dead"] = "dead", ["https://all"] = hello(EXP_A, 0) }
+	local saved = open(list, serves, EXP_A, MATCH)
+	assert(saved, "used")
+	eq(saved.url, "https://all")
+	local _, _, problem = open(list, { ["https://dead"] = "dead" }, EXP_A, MATCH)
+	contains(problem, "The tunnel https://dead isn't answering")
+	eq(#list, 2, "nothing dropped")
+end)
+
+test("learn: an entry learns its place from its serve; a live one replaces a dead entry for that place", function()
+	local list = {
+		{ url = "https://dead", token = "", universeId = EXP_A, placeId = LOBBY, pairedAt = 1 },
+		{ url = "https://new", token = "", pairedAt = 0 },
+		{ url = "https://b", token = "", universeId = EXP_B, placeId = B_PLACE },
+	}
+	local learned, changed = Match.learn(list, "https://new", hello(EXP_A, LOBBY, 1, "A"))
+	eq(changed, true)
+	eq(#learned, 2, "the dead lobby entry is replaced by the one that answers for the lobby")
+	local _, again = Match.learn(learned, "https://new", hello(EXP_A, LOBBY, 2, "A"))
+	eq(again, false, "nothing new")
+	local _, other = Match.learn(learned, "https://nope", hello(EXP_A, LOBBY))
+	eq(other, false, "unknown url")
+end)
+
+test("migrate: older settings move into the list once", function()
+	local existing = { { url = "https://kept", token = "", universeId = EXP_B, placeId = B_PLACE } }
+	local list, clear = Match.migrate(existing, {
+		TypeTorch_remote = { url = "https://legacy", token = "t" },
+		TypeTorch_remote_100 = { url = "https://kept", token = "t2" },
+		TypeTorch_remote_local = "junk",
+	})
+	eq(#list, 2, "legacy added, a known url not duplicated")
+	eq(#clear, 2, "both valid settings cleared")
+	local again, clearAgain = Match.migrate(list, {})
+	eq(#again, 2)
+	eq(#clearAgain, 0)
+end)
+
+-- the owner's report: switching places must never ask to re-pair
+
+test("scenario: several experiences and two places of one, switching back and forth", function()
+	local serves = {
+		["https://lobby"] = hello(EXP_A, LOBBY, 1, "A-lobby"),
+		["https://match"] = hello(EXP_A, MATCH, 2, "A-match"),
+		["https://b"] = hello(EXP_B, B_PLACE, 3, "B"),
+		["https://c"] = hello(EXP_C, C_PLACE, 4, "C"),
+	}
+	local list = {}
+	list = pair(list, "https://lobby", serves, 1) -- paired in the lobby
+	list = pair(list, "https://b", serves, 2) -- then in B
+	list = pair(list, "https://match", serves, 3) -- then in A's match place
+	list = pair(list, "https://c", serves, 4) -- then in C
+	eq(#list, 4, "every pairing kept")
+	local places = {
+		{ EXP_A, LOBBY, "https://lobby" },
+		{ EXP_B, B_PLACE, "https://b" },
+		{ EXP_A, MATCH, "https://match" },
+		{ EXP_C, C_PLACE, "https://c" },
+	}
+	for round = 1, 3 do
+		for _, place in places do
+			local saved, _, problem = open(list, serves, place[1], place[2])
+			assert(saved, `round {round}: place {place[2]} found no pairing ({tostring(problem)})`)
+			eq(saved.url, place[3], `round {round}: place {place[2]}`)
+		end
+	end
+	-- the match place's serve restarts with a new tunnel: only that place re-pairs, and only its entry changes
+	serves["https://match"] = "dead"
+	local _, _, problem = open(list, serves, EXP_A, MATCH)
+	contains(problem, "isn't answering")
+	eq((open(list, serves, EXP_A, LOBBY)).url, "https://lobby", "the lobby is unaffected")
+	serves["https://match2"] = hello(EXP_A, MATCH, 5, "A-match")
+	list = pair(list, "https://match2", serves, 5)
+	eq(#list, 4, "re-pair replaced only the match place's entry")
+	for _, place in places do
+		local expected = if place[2] == MATCH then "https://match2" else place[3]
+		eq((open(list, serves, place[1], place[2])).url, expected, `after re-pair: place {place[2]}`)
+	end
+end)
+
+test("scenario: the 0.7.1 shared pairing, a new place of another experience", function()
+	local list = Match.migrate({}, { TypeTorch_remote = { url = REMOTE.url, token = "t" } })
+	local serves = { [REMOTE.url] = hello(999, 5, 1, "Older") }
+	-- asked once (it doesn't know its place yet), not used: it serves another experience
+	local saved, _, problem = open(list, serves, GAME, PLACE)
+	eq(saved, nil)
+	contains(problem, "That serve is for Older")
+	-- it learns its place, and is no longer even asked from this experience
+	list = Match.learn(list, REMOTE.url, serves[REMOTE.url])
+	eq(#Match.candidates(list, GAME, PLACE), 0)
+	eq((open(list, serves, 999, 5)).url, REMOTE.url, "still used by its own place")
+	-- this computer's serve for the new place still wins locally
+	local localOne = { port = 34880, hello = hello(GAME, PLACE), remote = false }
+	eq(Match.choose({ localOne }, GAME, PLACE), localOne)
+end)
+
+test("scenario: an unpublished place offers the newest pairing that answers, behind Connect anyway", function()
+	local list = {
+		{ url = "https://old", token = "", universeId = EXP_A, placeId = LOBBY, pairedAt = 1 },
+		{ url = "https://newest", token = "", universeId = EXP_B, placeId = B_PLACE, pairedAt = 9 },
+	}
+	local serves = { ["https://old"] = hello(EXP_A, LOBBY), ["https://newest"] = "dead" }
+	local saved, found = open(list, serves, 0, 0)
+	assert(saved and found, "offered")
+	eq(saved.url, "https://old", "the newest that answers")
+	local remoteOne = { port = REMOTE, hello = found, remote = true }
 	local _, kind = Match.choose({ remoteOne }, 0, 0)
 	eq(Match.maySync(kind, false, false, true), false, "needs Connect anyway")
+	eq(Match.maySync(kind, true, false, true), true)
 end)
 
 local failed = 0

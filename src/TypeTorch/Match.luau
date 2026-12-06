@@ -38,6 +38,7 @@ export type Saved = {
 	universeId: number?,
 	placeId: number?,
 	project: string?,
+	pairedAt: number?, -- os.time() of the pairing (0: moved from an older setting)
 }
 
 -- "match": sync by itself. "otherPlace": the same experience, another place (another project). "otherExperience".
@@ -83,10 +84,14 @@ end
 function Match.choose(found: { Candidate }, gameId: number, placeId: number, anyway: boolean?): (Candidate?, Kind?)
 	local locals = {}
 	local remoteOne = nil
+	local remoteMatch = nil
 	local sameExperience = nil
 	for _, candidate in found do
 		if candidate.remote then
 			remoteOne = remoteOne or candidate
+			if not remoteMatch and Match.classify(candidate.hello, gameId, placeId, true) == "match" then
+				remoteMatch = candidate
+			end
 		else
 			table.insert(locals, candidate)
 			if Match.isExact(candidate.hello, gameId, placeId) then
@@ -97,10 +102,10 @@ function Match.choose(found: { Candidate }, gameId: number, placeId: number, any
 			end
 		end
 	end
-	local remoteKind = if remoteOne then Match.classify(remoteOne.hello, gameId, placeId, true) else nil
-	if remoteOne and remoteKind == "match" then
-		return remoteOne, "match"
+	if remoteMatch then
+		return remoteMatch, "match"
 	end
+	local remoteKind = if remoteOne then Match.classify(remoteOne.hello, gameId, placeId, true) else nil
 	if sameExperience then
 		return sameExperience, "match"
 	end
@@ -176,27 +181,175 @@ function Match.savedFits(saved: Saved, gameId: number): boolean
 	return gameId == 0 or saved.universeId == nil or saved.universeId == gameId
 end
 
-export type SavedSources = {
-	experience: any, -- TypeTorch_remote_<GameId>
-	last: any, -- the pairing made last (TypeTorch_remote_<its universeId>), for unpublished places
-	legacy: any, -- TypeTorch_remote: the one pairing all places shared before 0.7.2
-	unpublished: any, -- TypeTorch_remote_local: an unpublished place's pairing (unreleased builds)
-}
+-- The pairing store: every pairing this plugin made, until Forget, as one list in the plugin settings
+-- (TypeTorch_pairings). An entry is for one place: its serve's universeId and placeId (filled in from its hello; an
+-- entry moved from an older setting has none until its serve first answers). Pairing again for a place replaces only
+-- that place's entry; a dead tunnel's entry is kept (Re-pair replaces it).
 
--- Which saved pairing the open place considers, and where it came from ("experience", "last", "legacy",
--- "unpublished"). A published place takes its experience's, else an older shared one that doesn't say it's for
--- another experience. An unpublished place gets the last pairing (or an older one), only ever as an option.
-function Match.pickSaved(sources: SavedSources, gameId: number): (Saved?, string?)
-	local order = if gameId ~= 0
-		then { "experience", "legacy", "unpublished" }
-		else { "last", "legacy", "unpublished" }
-	for _, source in order do
-		local saved = Match.parseSaved((sources :: any)[source])
-		if saved and Match.savedFits(saved, gameId) then
-			return saved, source
+-- The saved list, keeping only valid entries.
+function Match.parsePairings(value: any): { Saved }
+	local list = {}
+	if type(value) ~= "table" then
+		return list
+	end
+	for _, item in value do
+		local saved = Match.parseSaved(item)
+		if saved then
+			saved.pairedAt = if type(item.pairedAt) == "number" then item.pairedAt else nil
+			table.insert(list, saved)
 		end
 	end
-	return nil, nil
+	return list
+end
+
+local function samePlace(a: Saved, b: Saved): boolean
+	return a.universeId ~= nil and a.placeId ~= nil and a.universeId == b.universeId and a.placeId == b.placeId
+end
+
+local function copyList(list: { Saved }): { Saved }
+	local out = {}
+	for _, item in list do
+		table.insert(out, item)
+	end
+	return out
+end
+
+-- The list with `entry` saved: it replaces the entry for the same place (same universeId and placeId) or the same
+-- url, and nothing else; otherwise it is added. Returns a new list.
+function Match.upsert(list: { Saved }, entry: Saved): { Saved }
+	local out = {}
+	local placed = false
+	for _, item in list do
+		if samePlace(item, entry) or item.url == entry.url then
+			if not placed then
+				table.insert(out, entry)
+				placed = true
+			end
+		else
+			table.insert(out, item)
+		end
+	end
+	if not placed then
+		table.insert(out, entry)
+	end
+	return out
+end
+
+-- The list without the pairing at `url` (Forget). Returns a new list.
+function Match.remove(list: { Saved }, url: string): { Saved }
+	local out = {}
+	for _, item in list do
+		if item.url ~= url then
+			table.insert(out, item)
+		end
+	end
+	return out
+end
+
+-- The saved pairings an open place asks, in order. A published place: the entry for this very place, then the other
+-- entries of its experience (a serve may say it serves this place too), then entries that don't know their experience
+-- yet (moved from older settings), newest pairing first within each; never another experience's. An unpublished place
+-- (only ever behind "Connect anyway"): the newest `limit` pairings.
+function Match.candidates(list: { Saved }, gameId: number, placeId: number, limit: number?): { Saved }
+	local exact, experience, unknown = {}, {}, {}
+	local function newestFirst(a: Saved, b: Saved): boolean
+		return (a.pairedAt or 0) > (b.pairedAt or 0)
+	end
+	if gameId == 0 then
+		local all = copyList(list)
+		table.sort(all, newestFirst)
+		local out = {}
+		for index = 1, math.min(#all, limit or 3) do
+			table.insert(out, all[index])
+		end
+		return out
+	end
+	for _, item in list do
+		if item.universeId == nil then
+			table.insert(unknown, item)
+		elseif item.universeId == gameId then
+			table.insert(if item.placeId == placeId then exact else experience, item)
+		end
+	end
+	table.sort(exact, newestFirst)
+	table.sort(experience, newestFirst)
+	table.sort(unknown, newestFirst)
+	local out = exact
+	for _, group in { experience, unknown } do
+		for _, item in group do
+			table.insert(out, item)
+		end
+	end
+	return out
+end
+
+-- Which of the place's pairings (`candidates`, from Match.candidates) to use: asked in order through `answer` (saved
+-- -> probe, detail, as Control.probe returns them; App adds the back-off), the first whose serve says it serves this
+-- place. In an unpublished place, the first that answers at all (only ever behind "Connect anyway"). Returns (saved,
+-- hello) or nil, and the Server card's line about the first pairing that didn't fit (nil when one fits).
+function Match.select(
+	candidates: { Saved },
+	answer: (Saved) -> (string, any),
+	gameId: number,
+	placeId: number
+): (Saved?, Hello?, string?)
+	local problem = nil
+	for _, saved in candidates do
+		local probe, detail = answer(saved)
+		local kind = if probe == "ok" then Match.classify(detail, gameId, placeId, true) else nil
+		if kind == "match" or kind == "unpublished" then
+			return saved, detail, nil
+		end
+		problem = problem or Match.describeRemote(saved.url, probe, detail, gameId, placeId)
+	end
+	return nil, nil, problem
+end
+
+-- After a serve answered for the pairing at `url`: its entry with what the hello says filled in (Match.fillSaved).
+-- An entry that now names a place drops an older entry for that same place (this one answers). Returns (list, changed).
+function Match.learn(list: { Saved }, url: string, hello: Hello): ({ Saved }, boolean)
+	for _, item in list do
+		if item.url == url then
+			local filled, changed = Match.fillSaved(item, hello)
+			if not changed then
+				return list, false
+			end
+			filled.pairedAt = item.pairedAt
+			return Match.upsert(Match.remove(list, url), filled), true
+		end
+	end
+	return list, false
+end
+
+-- Older settings to move into the store: { [setting name] = value }. 0.7.1 kept one pairing for all places
+-- (TypeTorch_remote); unreleased builds one per experience (TypeTorch_remote_<universeId>) or for unpublished places
+-- (TypeTorch_remote_local). Their entries are added unless the store has that url (or that place) already. Returns
+-- (list, the setting names to clear).
+function Match.migrate(list: { Saved }, older: { [string]: any }): ({ Saved }, { string })
+	local out = list
+	local clear = {}
+	local names = {}
+	for name in older do
+		table.insert(names, name)
+	end
+	table.sort(names)
+	for _, name in names do
+		local saved = Match.parseSaved(older[name])
+		if saved then
+			local known = false
+			for _, item in out do
+				if item.url == saved.url or samePlace(item, saved) then
+					known = true
+				end
+			end
+			if not known then
+				saved.pairedAt = 0
+				out = Match.upsert(out, saved)
+			end
+			table.insert(clear, name)
+		end
+	end
+	return out, clear
 end
 
 -- Seconds to wait before asking a remote again after `failures` tries in a row that got no serve.
@@ -215,33 +368,6 @@ function Match.afterProbe(probe: string, matched: boolean, failures: number): (n
 		return 0, if matched then 0 else Match.REMOTE_RECHECK
 	end
 	return failures + 1, Match.remoteDelay(failures + 1)
-end
-
--- Where a pairing found under an older key ("legacy", "unpublished": Match.pickSaved's source) moves once its serve
--- answers: the experience its hello names, unless that experience has a pairing already (`taken`), when it stays.
--- Returns the universeId to move it to, or nil.
-function Match.adoptTo(source: string?, hello: Hello, taken: boolean): number?
-	if source ~= "legacy" and source ~= "unpublished" then
-		return nil
-	end
-	local universeId = positive(hello.universeId)
-	if not universeId or taken then
-		return nil
-	end
-	return universeId
-end
-
--- What "Use this computer's serve" clears for a pairing from `source`: an unpublished place only stops offering the
--- last pairing ("forgetLast", its experience keeps it); otherwise the pairing itself is deleted ("delete"). Never
--- anything for a pairing this place doesn't consider (nil source).
-function Match.forgetAction(source: string?, gameId: number): string?
-	if source == nil then
-		return nil
-	end
-	if source == "last" and gameId == 0 then
-		return "forgetLast"
-	end
-	return "delete"
 end
 
 local function placeText(hello: Hello): string
