@@ -28,7 +28,7 @@ local Panel = require(script.Parent.Panel)
 
 local App = {}
 
-local VERSION = "0.7.2"
+local VERSION = "0.7.3"
 local PROBE_SECONDS = 2
 local HEARTBEAT_SECONDS = 5
 local STATUS_SECONDS = 3
@@ -43,8 +43,11 @@ local LIVE_SETTING = "TypeTorch_livePlaytest"
 -- Every pairing with a remote serve (`typetorch serve --remote` behind a tunnel) this plugin made, until Forget: a
 -- list of { url, token, universeId, placeId, project, pairedAt } (Match.Saved), one per place, in one setting shared
 -- by every open Studio (re-read before each change). Opening a place asks the pairings for it (Match.candidates) and
--- uses the one whose serve says it serves this place.
+-- uses the one whose serve says it serves this place. A serve hub's pairing (one gateway per PC, `GET /tt/hub`) is one
+-- entry for every place its device is granted: pairing once per PC is enough.
 local PAIRINGS_SETTING = "TypeTorch_pairings"
+-- How often a hub pairing's `GET /tt/hub` (its device name and running projects, for the panel) is asked again.
+local HUB_REFRESH_SECONDS = 30
 -- Older settings, moved into the list once (Match.migrate): REMOTE_SETTING held the one pairing of all places (0.7.1
 -- and before); unreleased builds kept TypeTorch_remote_<universeId> and REMOTE_LOCAL_SETTING.
 local REMOTE_SETTING = "TypeTorch_remote"
@@ -81,8 +84,14 @@ local state = {
 	-- and when (os.clock) to ask it again: a dead tunnel is asked less and less often (Match.afterProbe).
 	probes = {},
 	remoteMatched = false, -- a pairing answers for this place
-	-- What the Server card says about this place's pairing: dead, refused, or for another place (Match.describeRemote).
+	-- What the Server card says about this place's pairing: dead, refused, or for another place (Match.describeRemote),
+	-- and whether Re-pair is the fix (not for a hub that answered: its owner grants or starts the serve).
 	remoteStatus = "",
+	remoteRepair = false,
+	remoteSaved = nil :: Match.Saved?, -- the saved pairing of Control.remote (the panel shows a hub's device and projects)
+	-- Per pairing url: when (os.clock) to ask `GET /tt/hub` again, the tries in a row that got no answer, and whether
+	-- an older serve answered it (asked once a session for a pairing that isn't a hub yet).
+	hubChecks = {},
 	emptyProbes = 0,
 	session = nil,
 	lastSyncAt = nil :: number?,
@@ -232,6 +241,64 @@ local function resetRemoteProbe()
 	state.probes = {}
 	state.remoteMatched = false
 	state.remoteStatus = ""
+	state.remoteRepair = false
+	state.hubChecks = {}
+end
+
+-- The saved pairing at `url`, if any.
+local function savedAt(url: string?): Match.Saved?
+	for _, item in state.pairings do
+		if item.url == url then
+			return item
+		end
+	end
+	return nil
+end
+
+-- Asks `GET /tt/hub` of the hub pairings (every HUB_REFRESH_SECONDS) and, once a session, of this place's other
+-- pairings (an older serve's pairing turns into the PC's hub pairing when its owner updates the CLI). What a hub says
+-- (its name for this device, the running projects it may use) is saved with its pairing. Returns whether the list
+-- changed.
+local function refreshHubs(): boolean
+	local plugin = state.plugin
+	local changedAny = false
+	for _, item in state.pairings do
+		local check = state.hubChecks[item.url]
+		if not check then
+			check = { nextAt = 0, failures = 0, notHub = false }
+			state.hubChecks[item.url] = check
+		end
+		local asked = false
+		for _, candidate in state.remoteCandidates do
+			asked = asked or candidate.url == item.url
+		end
+		local wanted = item.hub or (not check.notHub and asked)
+		if wanted and os.clock() >= check.nextAt then
+			local ok, info = Control.hubInfo(Match.endpoint(item))
+			if ok then
+				check.failures = 0
+				check.nextAt = os.clock() + HUB_REFRESH_SECONDS
+				if plugin and state.mode == "edit" then
+					local list, changed =
+						Match.applyHub(Match.parsePairings(plugin:GetSetting(PAIRINGS_SETTING)), item.url, info)
+					if changed then
+						plugin:SetSetting(PAIRINGS_SETTING, list)
+					end
+					state.pairings = list
+					changedAny = changedAny or changed
+				end
+			elseif info == nil then
+				-- answered, but not as a hub: an older serve (or a token the hub no longer knows)
+				check.failures = 0
+				check.notHub = not item.hub
+				check.nextAt = os.clock() + HUB_REFRESH_SECONDS
+			else
+				check.failures += 1
+				check.nextAt = os.clock() + Match.remoteDelay(check.failures)
+			end
+		end
+	end
+	return changedAny
 end
 
 -- Changes the saved pairings: re-read first (another Studio may have paired meanwhile), then `change`, then saved.
@@ -259,7 +326,8 @@ local function discover(): { Server }
 			state.probes[saved.url] = entry
 		end
 		if os.clock() >= entry.nextAt or not entry.last then
-			local probe, detail = Control.probe({ url = saved.url, token = saved.token })
+			local probe, detail, status = Control.probe(Match.endpoint(saved))
+			probe = Match.hubProbe(probe, status, saved.hub)
 			entry.last = { probe = probe, detail = detail }
 			local matched = probe == "ok" and Match.classify(detail, game.GameId, game.PlaceId, true) == "match"
 			local delay
@@ -279,15 +347,20 @@ local function discover(): { Server }
 		end
 		return entry.last.probe, entry.last.detail
 	end
-	local saved, hello, problem = Match.select(state.remoteCandidates, answer, game.GameId, game.PlaceId)
+	if refreshHubs() and not state.useLocal then
+		state.remoteCandidates = Match.candidates(state.pairings, game.GameId, game.PlaceId)
+	end
+	local saved, hello, problem, repair = Match.select(state.remoteCandidates, answer, game.GameId, game.PlaceId)
 	if learned then
 		state.remoteCandidates = Match.candidates(state.pairings, game.GameId, game.PlaceId)
 	end
-	local inUse = if saved then { url = saved.url, token = saved.token } else nil
+	local inUse = if saved then Match.endpoint(saved) else nil
 	state.remoteMatched = inUse ~= nil and game.GameId ~= 0
 	state.remoteStatus = problem or ""
+	state.remoteRepair = repair
 	local first = state.remoteCandidates[1]
-	Control.remote = inUse or (if first then { url = first.url, token = first.token } else nil)
+	Control.remote = inUse or (if first then Match.endpoint(first) else nil)
+	state.remoteSaved = if Control.remote then savedAt(Control.remote.url) else nil
 	for _, server in Control.discoverLocal(game.GameId, game.PlaceId, state.remoteMatched) do
 		table.insert(found, { port = server.port, hello = server.hello, remote = false })
 	end
@@ -393,7 +466,16 @@ local function loop()
 				lastHeartbeat = os.clock()
 				local server = state.server
 				local ok, hello = Control.request(server.port, "GET", "/tt/hello")
-				if ok and hello.pid ~= server.hello.pid then
+				-- a hub routes by place: if this place's serve stopped, it may answer with another serve
+				if
+					ok
+					and type(hello) == "table"
+					and (
+						hello.pid ~= server.hello.pid
+						or hello.universeId ~= server.hello.universeId
+						or hello.placeId ~= server.hello.placeId
+					)
+				then
 					stopSession()
 					state.lostAt = os.time()
 					state.lostProject = server.hello.project
@@ -718,7 +800,8 @@ loadRemote = function()
 	state.useLocal = plugin:GetSetting(useLocalKey()) == true
 	state.remoteCandidates = if state.useLocal then {} else Match.candidates(state.pairings, game.GameId, game.PlaceId)
 	local first = state.remoteCandidates[1]
-	Control.remote = if first then { url = first.url, token = first.token } else nil
+	Control.remote = if first then Match.endpoint(first) else nil
+	state.remoteSaved = if first then first else nil
 	resetRemoteProbe()
 end
 
@@ -757,17 +840,22 @@ function App.pairRemote(link: string)
 	local okId, userId = pcall(function()
 		return game:GetService("StudioService"):GetUserId()
 	end)
-	local ok, token = Control.pair(url, code, deviceName(), if okId then userId else nil)
+	local ok, token, grant = Control.pair(url, code, deviceName(), if okId then userId else nil)
 	if not ok then
 		state.remoteMessage = `Couldn't pair: {token}`
 		render()
 		return
 	end
-	-- Saved for the place its serve says it serves (asked right away), whatever place it was pasted in. It replaces
-	-- only an older pairing for that same place (a Re-pair after the tunnel changed); every other pairing stays.
-	local remote = { url = url, token = token }
-	local probe, hello = Control.probe(remote)
-	local saved: Match.Saved = { url = url, token = token }
+	-- A serve hub (one gateway per PC): one pairing for every place this device is granted, never pinned to a place.
+	-- An older serve's: saved for the place its serve says it serves (asked right away), whatever place it was pasted
+	-- in. Either replaces only an older pairing for that same url (or, for an older serve, that same place: a Re-pair
+	-- after the tunnel changed); every other pairing stays.
+	local isHub, info = Control.hubInfo({ url = url, token = token })
+	local saved: Match.Saved = if isHub
+		then Match.hubSaved(url, token, info, grant, os.time())
+		else { url = url, token = token }
+	local probe, hello, status = Control.probe(Match.endpoint(saved))
+	probe = Match.hubProbe(probe, status, saved.hub)
 	if probe == "ok" then
 		saved = Match.fillSaved(saved, hello)
 	end
@@ -776,8 +864,9 @@ function App.pairRemote(link: string)
 		return Match.upsert(list, saved)
 	end)
 	state.plugin:SetSetting(useLocalKey(), nil)
-	local problem = Match.describeRemote(url, probe, hello, game.GameId, game.PlaceId)
-	state.remoteMessage = if problem then `Paired with {url}, but: {problem}` else `Paired with {url}`
+	local problem = Match.describeRemote(url, probe, hello, game.GameId, game.PlaceId, saved)
+	local paired = if isHub then `Paired with {url} as {info.device.label} (one pairing for that PC's projects)` else `Paired with {url}`
+	state.remoteMessage = if problem then `{paired}, but: {problem}` else paired
 	state.lostAt = nil
 	loadRemote()
 	App.reconnect()
@@ -809,7 +898,9 @@ function App.forgetPairing()
 	editPairings(function(list)
 		return Match.remove(list, remote.url)
 	end)
-	state.remoteMessage = `Forgot the pairing with {remote.url}`
+	state.remoteMessage = if remote.hub
+		then `Forgot the pairing with {remote.url} (every place of that PC)`
+		else `Forgot the pairing with {remote.url}`
 	state.lostAt = nil
 	loadRemote()
 	App.reconnect()

@@ -5,6 +5,7 @@
 local Assets = require(script.Parent.Assets)
 local Control = require(script.Parent.Control)
 local Icons = require(script.Parent.Icons)
+local Match = require(script.Parent.Match)
 local Widgets = require(script.Parent.Widgets)
 local COLORS = Widgets.COLORS
 local make = Widgets.make
@@ -104,6 +105,8 @@ function Panel.new(plugin: Plugin, actions, version: string)
 	self.remoteCard = remoteCard
 	Widgets.line(remoteCard, "Server", 15, COLORS.text, Enum.Font.BuilderSansBold)
 	self.remoteLine = Widgets.line(remoteCard, "", 14, COLORS.text)
+	-- A hub pairing (one per PC): the hub's name for this Studio and the running projects it may use.
+	self.remoteHub = Widgets.line(remoteCard, "", 14, COLORS.dim)
 	-- What's wrong with the paired remote: dead tunnel, refused, or for another place (Match.describeRemote).
 	self.remoteStatus = Widgets.line(remoteCard, "", 14, COLORS.warn)
 	self.remoteLink = Widgets.textBox(remoteCard, "")
@@ -291,7 +294,11 @@ function Panel:render(state)
 	local problem = if type(using) == "table" then "" else state.remoteStatus or ""
 	self.remoteStatus.Text = problem
 	self.remoteStatus.Visible = remote ~= nil and problem ~= ""
-	self.repairButton.Visible = remote ~= nil and problem ~= ""
+	-- not for a hub that answered (403 / 404): the owner grants the project or starts its serve
+	self.repairButton.Visible = remote ~= nil and problem ~= "" and state.remoteRepair ~= false
+	local hubText = if remote then Match.describeHub(state.remoteSaved) else nil
+	self.remoteHub.Text = hubText or ""
+	self.remoteHub.Visible = hubText ~= nil
 	self.remoteLink.PlaceholderText = if remote
 		then "new pairing link, to switch servers"
 		else "pairing link, e.g. https://serve.example.com#code"
@@ -300,8 +307,8 @@ function Panel:render(state)
 		else "To use someone else's serve, paste the link from `typetorch serve pair --url`."
 	local saved = state.pairings and #state.pairings or 0
 	if saved > 0 then
-		-- every pairing stays saved, one per place: opening a place picks the one whose serve serves it
-		self.remoteHint.Text ..= ` {saved} pairing{if saved == 1 then "" else "s"} saved (one per place).`
+		-- every pairing stays saved, one per place (a hub's: one per PC): opening a place picks the one that serves it
+		self.remoteHint.Text ..= ` {saved} pairing{if saved == 1 then "" else "s"} saved (one per place, or one per PC for a serve hub).`
 	end
 	self.localButton.Visible = remote ~= nil
 	self.pairedButton.Visible = state.useLocal == true
