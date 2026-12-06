@@ -11,6 +11,9 @@ local failed = 0
 print("== tests/match.spec.luau")
 failed += require("./match.spec")
 
+print("\n== tests/hub.spec.luau")
+failed += require("./hub.spec")
+
 print("\n== syntax check")
 local function check(dir: string)
 	for _, name in fs.readDir(dir) do
