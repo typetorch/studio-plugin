@@ -5,6 +5,7 @@
 local Assets = require(script.Parent.Assets)
 local Control = require(script.Parent.Control)
 local Icons = require(script.Parent.Icons)
+local Match = require(script.Parent.Match)
 local Widgets = require(script.Parent.Widgets)
 local COLORS = Widgets.COLORS
 local make = Widgets.make
@@ -104,6 +105,10 @@ function Panel.new(plugin: Plugin, actions, version: string)
 	self.remoteCard = remoteCard
 	Widgets.line(remoteCard, "Server", 15, COLORS.text, Enum.Font.BuilderSansBold)
 	self.remoteLine = Widgets.line(remoteCard, "", 14, COLORS.text)
+	-- A hub pairing (one per PC): the hub's name for this Studio and the running projects it may use.
+	self.remoteHub = Widgets.line(remoteCard, "", 14, COLORS.dim)
+	-- What's wrong with the paired remote: dead tunnel, refused, or for another place (Match.describeRemote).
+	self.remoteStatus = Widgets.line(remoteCard, "", 14, COLORS.warn)
 	self.remoteLink = Widgets.textBox(remoteCard, "")
 	local function pair()
 		local link = self.remoteLink.Text
@@ -120,8 +125,19 @@ function Panel.new(plugin: Plugin, actions, version: string)
 	end)
 	local remoteButtons = Widgets.buttonRow(remoteCard)
 	self.pairButton = Widgets.button(remoteButtons, "Pair", pair)
+	-- Re-pair: paste the new link (a quick tunnel gets a new URL each time serve --remote restarts).
+	self.repairButton = Widgets.button(remoteButtons, "Re-pair", function()
+		self.remoteLink.Text = ""
+		self.remoteLink:CaptureFocus()
+	end)
 	self.localButton = Widgets.button(remoteButtons, "Use this computer's serve", function()
-		actions.forgetRemote()
+		actions.useLocal(true)
+	end)
+	self.pairedButton = Widgets.button(remoteButtons, "Use the paired serve", function()
+		actions.useLocal(false)
+	end)
+	self.forgetButton = Widgets.button(remoteButtons, "Forget pairing", function()
+		actions.forgetPairing()
 	end)
 	self.remoteHint = Widgets.line(remoteCard, "", 14, COLORS.dim)
 	self.remoteMessage = Widgets.line(remoteCard, "", 14, COLORS.dim)
@@ -268,14 +284,35 @@ function Panel:render(state)
 	end
 
 	local remote = Control.remote
-	self.remoteLine.Text = if remote then `Remote: {remote.url}` else "This computer's typetorch serve"
+	-- The serve actually in use, and the pairing when it isn't that one.
+	local using = if state.server and state.phase == "connected" then state.server.port else nil
+	self.remoteLine.Text = if remote and type(using) == "table"
+		then `Remote: {remote.url}`
+		elseif remote and using then `This computer's typetorch serve (paired with {remote.url}, not in use)`
+		elseif remote then `Paired with {remote.url}`
+		else "This computer's typetorch serve"
+	local problem = if type(using) == "table" then "" else state.remoteStatus or ""
+	self.remoteStatus.Text = problem
+	self.remoteStatus.Visible = remote ~= nil and problem ~= ""
+	-- not for a hub that answered (403 / 404): the owner grants the project or starts its serve
+	self.repairButton.Visible = remote ~= nil and problem ~= "" and state.remoteRepair ~= false
+	local hubText = if remote then Match.describeHub(state.remoteSaved) else nil
+	self.remoteHub.Text = hubText or ""
+	self.remoteHub.Visible = hubText ~= nil
 	self.remoteLink.PlaceholderText = if remote
 		then "new pairing link, to switch servers"
 		else "pairing link, e.g. https://serve.example.com#code"
 	self.remoteHint.Text = if remote
 		then "Paste a new link from `typetorch serve pair --url` to switch, or go back to this computer's serve."
 		else "To use someone else's serve, paste the link from `typetorch serve pair --url`."
+	local saved = state.pairings and #state.pairings or 0
+	if saved > 0 then
+		-- every pairing stays saved, one per place (a hub's: one per PC): opening a place picks the one that serves it
+		self.remoteHint.Text ..= ` {saved} pairing{if saved == 1 then "" else "s"} saved (one per place, or one per PC for a serve hub).`
+	end
 	self.localButton.Visible = remote ~= nil
+	self.pairedButton.Visible = state.useLocal == true
+	self.forgetButton.Visible = remote ~= nil
 	-- A pairing code works once: empty the box when the server switches (kept after a failed pair, to fix it).
 	local remoteUrl = if remote then remote.url else ""
 	if self.shownRemote ~= nil and self.shownRemote ~= remoteUrl then

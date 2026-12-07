@@ -2,7 +2,8 @@
 -- The plugin's controller. In edit mode it finds `typetorch serve` by itself (Control.discover every 2 s), attaches to
 -- the server whose universeId matches this place, runs Rojo's ServeSession against that server's Rojo, and reconnects
 -- on its own whenever the connection drops: nobody clicks Connect. A place that doesn't match (another experience, or
--- an unpublished file) is never synced without a click on "Connect anyway".
+-- an unpublished file) is never synced without a click on "Connect anyway". A paired remote serve is used only once its
+-- hello is for this very place (Match.luau); this computer's serves are still probed, and one for this place wins.
 -- In every mode it also listens for an agent's commands and forwards Studio's Output (Agent.luau). In a playtest's
 -- server it also syncs Rojo into the running game ("Live playtest", on by default) and sets LiveReload on
 -- ServerStorage.TypeTorchDev while that sync is up, so the kernel (0.5.4+) remounts the local payload on each change:
@@ -22,11 +23,12 @@ local Agent = require(script.Parent.Agent)
 local Assets = require(script.Parent.Assets)
 local Claude = require(script.Parent.Claude)
 local Control = require(script.Parent.Control)
+local Match = require(script.Parent.Match)
 local Panel = require(script.Parent.Panel)
 
 local App = {}
 
-local VERSION = "0.7.1"
+local VERSION = "0.7.3"
 local PROBE_SECONDS = 2
 local HEARTBEAT_SECONDS = 5
 local STATUS_SECONDS = 3
@@ -38,14 +40,24 @@ local AGENT_RECONNECT_WAIT = 10
 -- After the playtest sync connects, wait this long before turning LiveReload on: Rojo's first sync isn't a change.
 local LIVE_RELOAD_DELAY = 1
 local LIVE_SETTING = "TypeTorch_livePlaytest"
--- { url, token } of a paired remote serve (`typetorch serve --remote` behind a tunnel); nil: local serve.
+-- Every pairing with a remote serve (`typetorch serve --remote` behind a tunnel) this plugin made, until Forget: a
+-- list of { url, token, universeId, placeId, project, pairedAt } (Match.Saved), one per place, in one setting shared
+-- by every open Studio (re-read before each change). Opening a place asks the pairings for it (Match.candidates) and
+-- uses the one whose serve says it serves this place. A serve hub's pairing (one gateway per PC, `GET /tt/hub`) is one
+-- entry for every place its device is granted: pairing once per PC is enough.
+local PAIRINGS_SETTING = "TypeTorch_pairings"
+-- How often a hub pairing's `GET /tt/hub` (its device name and running projects, for the panel) is asked again.
+local HUB_REFRESH_SECONDS = 30
+-- Older settings, moved into the list once (Match.migrate): REMOTE_SETTING held the one pairing of all places (0.7.1
+-- and before); unreleased builds kept TypeTorch_remote_<universeId> and REMOTE_LOCAL_SETTING.
 local REMOTE_SETTING = "TypeTorch_remote"
+local REMOTE_LOCAL_SETTING = "TypeTorch_remote_local"
 -- Must match REMOTE_DEFAULT_PORT in cli src/serve/remote.ts.
 local LOCAL_GATEWAY_PORT = 34890
 -- The key the Play client's requests carry through the server's bridge (Control.serveBridge); Edit makes it.
 local BRIDGE_SETTING = "TypeTorch_bridgeKey"
 
-type Server = { port: Control.Endpoint, hello: Control.Hello }
+type Server = { port: Control.Endpoint, hello: Control.Hello, remote: boolean? }
 
 local state = {
 	id = HttpService:GenerateGUID(false),
@@ -57,8 +69,29 @@ local state = {
 	detail = "",
 	server = nil :: Server?,
 	candidates = {} :: { Server },
-	confirmed = {} :: { [number]: boolean }, -- pid -> clicked "Connect anyway"
-	anyway = false, -- an agent asked to connect anyway: accept the server whatever its experience
+	confirmed = {} :: { [string]: boolean }, -- Match.serverId -> clicked "Connect anyway"
+	anyway = false, -- an agent asked to connect anyway: accept a local server whatever its experience
+	-- How state.server relates to this place (Match.Kind), and whether it may be used: a match, or accepted by hand.
+	-- Hot asset jobs and the Claude window go only to an allowed server.
+	serverKind = nil :: string?,
+	serverAllowed = false,
+	-- Every saved pairing (Match.parsePairings), the ones this place asks, in order (Match.candidates), and whether
+	-- the user chose this computer's serve for this place (the pairings stay saved).
+	pairings = {},
+	remoteCandidates = {},
+	useLocal = false,
+	-- Per pairing url: its last answer ({ probe, detail } from Control.probe), the tries in a row that got no serve,
+	-- and when (os.clock) to ask it again: a dead tunnel is asked less and less often (Match.afterProbe).
+	probes = {},
+	remoteMatched = false, -- a pairing answers for this place
+	-- What the Server card says about this place's pairing: dead, refused, or for another place (Match.describeRemote),
+	-- and whether Re-pair is the fix (not for a hub that answered: its owner grants or starts the serve).
+	remoteStatus = "",
+	remoteRepair = false,
+	remoteSaved = nil :: Match.Saved?, -- the saved pairing of Control.remote (the panel shows a hub's device and projects)
+	-- Per pairing url: when (os.clock) to ask `GET /tt/hub` again, the tries in a row that got no answer, and whether
+	-- an older serve answered it (asked once a session for a pairing that isn't a hub yet).
+	hubChecks = {},
 	emptyProbes = 0,
 	session = nil,
 	lastSyncAt = nil :: number?,
@@ -93,13 +126,25 @@ local state = {
 
 local panel
 local createUi: (Plugin) -> ()
+local loadRemote: () -> ()
 local checkAssets: () -> ()
 
 local function settingKey(): string
 	return `TypeTorch_autoConnect_{if game.PlaceId ~= 0 then tostring(game.PlaceId) else "local"}`
 end
 
--- The serve pid the user (or an agent) accepted for this place with "Connect anyway"; read by the playtest.
+-- An unreleased build's per-experience pairing setting (moved into PAIRINGS_SETTING).
+local function remoteKey(universeId: number): string
+	return `TypeTorch_remote_{universeId}`
+end
+
+-- "Use this computer's serve" for this place (its pairings stay saved).
+local function useLocalKey(): string
+	return `TypeTorch_useLocal_{if game.PlaceId ~= 0 then tostring(game.PlaceId) else "local"}`
+end
+
+-- The serve (Match.serverId) the user (or an agent) accepted for this place with "Connect anyway"; read by the
+-- playtest, a DataModel of its own.
 local function confirmedKey(): string
 	return `TypeTorch_confirmedPid_{if game.PlaceId ~= 0 then tostring(game.PlaceId) else "local"}`
 end
@@ -173,17 +218,177 @@ function App.helloBody()
 	}
 end
 
--- Which server to attach to: the one for this experience; an unpublished place only when exactly one runs.
-local function choose(found: { Server }): (Server?, boolean)
-	for _, server in found do
-		if game.GameId ~= 0 and server.hello.universeId == game.GameId then
-			return server, true
+-- Which server to attach to, and how it relates to this place (Match.choose).
+local function choose(found: { Server }): (Server?, string?)
+	return Match.choose(found :: any, game.GameId, game.PlaceId, state.anyway)
+end
+
+-- Whether the user accepted `server` for this place with "Connect anyway" (this session, or saved for the playtest).
+local function accepted(server: Server, saved: boolean?): boolean
+	local id = Match.serverId(server.port, server.hello)
+	if saved then
+		return state.plugin ~= nil and state.plugin:GetSetting(confirmedKey()) == id
+	end
+	return state.confirmed[id] == true
+end
+
+local function mayUse(server: Server, kind: string?, saved: boolean?): boolean
+	return Match.maySync(kind :: any, accepted(server, saved), state.anyway and not saved, type(server.port) == "table")
+end
+
+-- Asks the pairings again on the next probe (a new pairing, Reconnect, Connect anyway).
+local function resetRemoteProbe()
+	state.probes = {}
+	state.remoteMatched = false
+	state.remoteStatus = ""
+	state.remoteRepair = false
+	state.hubChecks = {}
+end
+
+-- The saved pairing at `url`, if any.
+local function savedAt(url: string?): Match.Saved?
+	for _, item in state.pairings do
+		if item.url == url then
+			return item
 		end
 	end
-	if #found == 1 or (state.anyway and #found > 0) then
-		return found[1], false
+	return nil
+end
+
+-- A pairing's endpoint: the same table while its url, token and hub stay the same, because the Claude window's
+-- connections reconnect when the endpoint changes.
+local endpoints: { [string]: any } = {}
+local function endpointOf(saved: Match.Saved): any
+	local known = endpoints[saved.url]
+	if not known or known.token ~= saved.token or known.hub ~= saved.hub then
+		known = Match.endpoint(saved)
+		endpoints[saved.url] = known
 	end
-	return nil, false
+	return known
+end
+
+Control.remoteAt = function(url)
+	local saved = savedAt(url)
+	return if saved then endpointOf(saved) else nil
+end
+
+-- Asks `GET /tt/hub` of the hub pairings (every HUB_REFRESH_SECONDS) and, once a session, of this place's other
+-- pairings (an older serve's pairing turns into the PC's hub pairing when its owner updates the CLI). What a hub says
+-- (its name for this device, the running projects it may use) is saved with its pairing. Returns whether the list
+-- changed.
+local function refreshHubs(): boolean
+	if state.useLocal or state.mode ~= "edit" then
+		return false
+	end
+	local plugin = state.plugin
+	local changedAny = false
+	for _, item in state.pairings do
+		local check = state.hubChecks[item.url]
+		if not check then
+			check = { nextAt = 0, failures = 0, notHub = false }
+			state.hubChecks[item.url] = check
+		end
+		local asked = false
+		for _, candidate in state.remoteCandidates do
+			asked = asked or candidate.url == item.url
+		end
+		local wanted = item.hub or (not check.notHub and asked)
+		if wanted and os.clock() >= check.nextAt then
+			local ok, info = Control.hubInfo(Match.endpoint(item))
+			if ok then
+				check.failures = 0
+				check.nextAt = os.clock() + HUB_REFRESH_SECONDS
+				if plugin then
+					local list, changed =
+						Match.applyHub(Match.parsePairings(plugin:GetSetting(PAIRINGS_SETTING)), item.url, info)
+					if changed then
+						plugin:SetSetting(PAIRINGS_SETTING, list)
+					end
+					state.pairings = list
+					changedAny = changedAny or changed
+				end
+			elseif info == nil then
+				-- answered, but not as a hub: an older serve (or a token the hub no longer knows)
+				check.failures = 0
+				check.notHub = not item.hub
+				check.nextAt = os.clock() + HUB_REFRESH_SECONDS
+			else
+				check.failures += 1
+				check.nextAt = os.clock() + Match.remoteDelay(check.failures)
+			end
+		end
+	end
+	return changedAny
+end
+
+-- Changes the saved pairings: re-read first (another Studio may have paired meanwhile), then `change`, then saved.
+local function editPairings(change: ({ Match.Saved }) -> { Match.Saved })
+	local plugin = state.plugin
+	if not plugin then
+		return
+	end
+	local list = change(Match.parsePairings(plugin:GetSetting(PAIRINGS_SETTING)))
+	plugin:SetSetting(PAIRINGS_SETTING, list)
+	state.pairings = list
+end
+
+-- Every serve this place could use: its pairings (each asked again only once its back-off is over, in order, until
+-- one answers for this place) and this computer's. While a pairing answers for this place, only local ports a serve
+-- answered on before are asked, so a Studio that only uses a remote gets no new HTTP permission prompt; otherwise the
+-- whole range is.
+local function discover(): { Server }
+	local found: { Server } = {}
+	local learned = false
+	local function answer(saved: Match.Saved): (string, any)
+		local entry = state.probes[saved.url]
+		if not entry then
+			entry = { failures = 0, nextAt = 0, last = nil }
+			state.probes[saved.url] = entry
+		end
+		if os.clock() >= entry.nextAt or not entry.last then
+			local probe, detail, status = Control.probe(Match.endpoint(saved))
+			probe = Match.hubProbe(probe, status, saved.hub)
+			entry.last = { probe = probe, detail = detail }
+			local matched = probe == "ok" and Match.classify(detail, game.GameId, game.PlaceId, true) == "match"
+			local delay
+			entry.failures, delay = Match.afterProbe(probe, matched, entry.failures)
+			entry.nextAt = os.clock() + delay
+			-- The serve's own word on what it serves goes with its pairing (an entry moved from an older setting
+			-- learns its place here, and stops being asked from other experiences' places).
+			if probe == "ok" and state.mode == "edit" and state.plugin then
+				local list, changed =
+					Match.learn(Match.parsePairings(state.plugin:GetSetting(PAIRINGS_SETTING)), saved.url, detail)
+				if changed then
+					state.plugin:SetSetting(PAIRINGS_SETTING, list)
+					state.pairings = list
+					learned = true
+				end
+			end
+		end
+		return entry.last.probe, entry.last.detail
+	end
+	if refreshHubs() then
+		state.remoteCandidates = Match.candidates(state.pairings, game.GameId, game.PlaceId)
+	end
+	local saved, hello, problem, repair, about = Match.select(state.remoteCandidates, answer, game.GameId, game.PlaceId)
+	if learned then
+		state.remoteCandidates = Match.candidates(state.pairings, game.GameId, game.PlaceId)
+	end
+	local inUse = if saved then endpointOf(saved) else nil
+	state.remoteMatched = inUse ~= nil and game.GameId ~= 0
+	state.remoteStatus = problem or ""
+	state.remoteRepair = repair
+	-- what Re-pair and Forget act on: the pairing in use, else the one the Server card's line is about
+	local shown = about or state.remoteCandidates[1]
+	Control.remote = inUse or (if shown then endpointOf(shown) else nil)
+	state.remoteSaved = if Control.remote then savedAt(Control.remote.url) else nil
+	for _, server in Control.discoverLocal(game.GameId, game.PlaceId, state.remoteMatched) do
+		table.insert(found, { port = server.port, hello = server.hello, remote = false })
+	end
+	if inUse then
+		table.insert(found, { port = inUse, hello = hello, remote = true })
+	end
+	return found
 end
 
 local function stopSession()
@@ -212,8 +417,12 @@ local function waitOrWake(seconds: number)
 	pcall(task.cancel, timer)
 end
 
--- Starts Rojo's sync against `server`. Returns when the session is connected or failed.
-local function connect(server: Server)
+-- Starts Rojo's sync against `server`. Returns when the session is connected or failed. Never syncs a server that
+-- isn't for this place unless it was accepted (`allowed`, from mayUse): every path to ServeSession goes through here.
+local function connect(server: Server, allowed: boolean)
+	if not allowed then
+		return
+	end
 	state.server = server
 	setPhase(
 		"connecting",
@@ -278,7 +487,23 @@ local function loop()
 				lastHeartbeat = os.clock()
 				local server = state.server
 				local ok, hello = Control.request(server.port, "GET", "/tt/hello")
-				if ok and hello.pid ~= server.hello.pid then
+				-- a hub's running projects (the panel) stay fresh while synced too
+				if refreshHubs() then
+					state.remoteCandidates = Match.candidates(state.pairings, game.GameId, game.PlaceId)
+				end
+				if Control.remote then
+					state.remoteSaved = savedAt(Control.remote.url)
+				end
+				-- a hub routes by place: if this place's serve stopped, it may answer with another serve
+				if
+					ok
+					and type(hello) == "table"
+					and (
+						hello.pid ~= server.hello.pid
+						or hello.universeId ~= server.hello.universeId
+						or hello.placeId ~= server.hello.placeId
+					)
+				then
 					stopSession()
 					state.lostAt = os.time()
 					state.lostProject = server.hello.project
@@ -290,9 +515,12 @@ local function loop()
 			waitOrWake(1)
 		else
 			-- Keep finding serve even when not syncing, so an agent's commands still reach this plugin.
-			local found = Control.discover()
+			local found = discover()
 			state.candidates = found
-			local server, matches = choose(found)
+			local server, kind = choose(found)
+			local allowed = server ~= nil and mayUse(server, kind)
+			state.serverKind = kind
+			state.serverAllowed = allowed
 			if server then
 				state.emptyProbes = 0
 			else
@@ -305,20 +533,21 @@ local function loop()
 				waitOrWake(PROBE_SECONDS)
 			elseif not server then
 				state.server = nil
-				local reason = if Control.remote
-					then `Can't reach {Control.remote.url}: {Control.lastRemoteError or "no answer"}`
+				local reason = if state.remoteStatus ~= ""
+					then state.remoteStatus
 					elseif #found == 0 then "Run `typetorch serve` in the game folder"
 					else `{#found} servers run, none for this experience ({game.GameId})`
 				-- After a drop it stays Disconnected (red) until serve is back, retrying meanwhile.
 				setPhase(if state.lostAt then "disconnected" else "waiting", reason)
 				waitOrWake(if state.emptyProbes > IDLE_PROBES then IDLE_PROBE_SECONDS else PROBE_SECONDS)
-			elseif not matches and not state.confirmed[server.hello.pid] and not state.anyway then
+			elseif not allowed then
 				state.server = server
+				local from = if type(server.port) == "table" then ` from {server.port.url}` else ""
 				setPhase(
 					"confirm",
-					if game.GameId == 0
-						then `This place isn't published. Sync {server.hello.project} into it?`
-						else `{server.hello.project} is for experience {server.hello.universeId}, this place is {game.GameId}`
+					if kind == "unpublished"
+						then `This place isn't published. Sync {server.hello.project}{from} into it?`
+						else `{server.hello.project}{from} is for experience {server.hello.universeId}, this place is {game.GameId}`
 				)
 				report()
 				waitOrWake(PROBE_SECONDS)
@@ -327,7 +556,7 @@ local function loop()
 				setPhase("connecting", "Rojo is starting")
 				waitOrWake(1)
 			else
-				connect(server)
+				connect(server, allowed)
 				if not state.session then
 					-- Failed or dropped: retry with a short backoff, re-probing in case serve moved.
 					waitOrWake(state.backoff)
@@ -462,6 +691,13 @@ function App.runJob(kind: string, quiet: boolean?, auto: boolean?)
 	if state.assets.job and state.assets.job.state == "running" and state.assets.jobServer == server then
 		return
 	end
+	-- Another place's serve, not accepted: this place's export never goes to it.
+	if not state.serverAllowed then
+		if not quiet then
+			assetsMessage(`{server.hello.project} isn't this place's serve: Connect anyway first`)
+		end
+		return
+	end
 	local check = kind == "assets-status"
 	if check then
 		state.assets.lastCheckClock = os.clock()
@@ -563,14 +799,38 @@ local function autoCheckLoop()
 	end
 end
 
--- Drops the connection and starts over (a full resync).
-local function loadRemote()
-	local saved = state.plugin and state.plugin:GetSetting(REMOTE_SETTING)
-	if type(saved) == "table" and type(saved.url) == "string" and type(saved.token) == "string" then
-		Control.remote = { url = saved.url, token = saved.token }
-	else
-		Control.remote = nil
+-- Loads the saved pairings (moving older settings into them once) and picks the ones this place asks
+-- (Match.candidates); "Use this computer's serve" for this place asks none.
+loadRemote = function()
+	local plugin = state.plugin
+	if not plugin then
+		return
 	end
+	local list = Match.parsePairings(plugin:GetSetting(PAIRINGS_SETTING))
+	local older = {
+		[REMOTE_SETTING] = plugin:GetSetting(REMOTE_SETTING),
+		[REMOTE_LOCAL_SETTING] = plugin:GetSetting(REMOTE_LOCAL_SETTING),
+	}
+	if game.GameId ~= 0 then
+		older[remoteKey(game.GameId)] = plugin:GetSetting(remoteKey(game.GameId))
+	end
+	local migrated, clear = Match.migrate(list, older)
+	if #clear > 0 and state.mode == "edit" then
+		editPairings(function(current)
+			return (Match.migrate(current, older))
+		end)
+		for _, name in clear do
+			plugin:SetSetting(name, nil)
+		end
+	else
+		state.pairings = migrated
+	end
+	state.useLocal = plugin:GetSetting(useLocalKey()) == true
+	state.remoteCandidates = if state.useLocal then {} else Match.candidates(state.pairings, game.GameId, game.PlaceId)
+	local first = state.remoteCandidates[1]
+	Control.remote = if first then endpointOf(first) else nil
+	state.remoteSaved = if first then first else nil
+	resetRemoteProbe()
 end
 
 -- Who this Studio is, for the owner's `typetorch serve devices`.
@@ -608,23 +868,67 @@ function App.pairRemote(link: string)
 	local okId, userId = pcall(function()
 		return game:GetService("StudioService"):GetUserId()
 	end)
-	local ok, token = Control.pair(url, code, deviceName(), if okId then userId else nil)
+	local ok, token, grant = Control.pair(url, code, deviceName(), if okId then userId else nil)
 	if not ok then
 		state.remoteMessage = `Couldn't pair: {token}`
 		render()
 		return
 	end
-	state.plugin:SetSetting(REMOTE_SETTING, { url = url, token = token })
-	state.remoteMessage = `Paired with {url}`
+	-- A serve hub (one gateway per PC): one pairing for every place this device is granted, never pinned to a place.
+	-- An older serve's: saved for the place its serve says it serves (asked right away), whatever place it was pasted
+	-- in. Either replaces only an older pairing for that same url (or, for an older serve, that same place: a Re-pair
+	-- after the tunnel changed); every other pairing stays.
+	local isHub, info = Control.hubInfo({ url = url, token = token })
+	local saved: Match.Saved = if isHub
+		then Match.hubSaved(url, token, info, grant, os.time())
+		else { url = url, token = token }
+	local probe, hello, status = Control.probe(Match.endpoint(saved))
+	probe = Match.hubProbe(probe, status, saved.hub)
+	if probe == "ok" then
+		saved = Match.fillSaved(saved, hello)
+	end
+	saved.pairedAt = os.time()
+	editPairings(function(list)
+		return Match.upsert(list, saved)
+	end)
+	state.plugin:SetSetting(useLocalKey(), nil)
+	local problem = Match.describeRemote(url, probe, hello, game.GameId, game.PlaceId, saved)
+	local paired = if isHub then `Paired with {url} as {info.device.label} (one pairing for that PC's projects)` else `Paired with {url}`
+	state.remoteMessage = if problem then `{paired}, but: {problem}` else paired
 	state.lostAt = nil
 	loadRemote()
 	App.reconnect()
 end
 
--- Back to the local serve (the pairing stays valid on the owner's side until they unpair it).
+-- This place uses this computer's serve (`on`), or its pairings again. The pairings stay saved either way.
+function App.useLocal(on: boolean)
+	state.plugin:SetSetting(useLocalKey(), if on then true else nil)
+	state.remoteMessage = if on
+		then "Using the typetorch serve on this computer (the pairing stays saved)"
+		else "Using this place's pairing"
+	state.lostAt = nil
+	loadRemote()
+	App.reconnect()
+end
+
+-- Back to the local serve. Kept for the panel's older action name.
 function App.forgetRemote()
-	state.plugin:SetSetting(REMOTE_SETTING, nil)
-	state.remoteMessage = "Using the typetorch serve on this computer"
+	App.useLocal(true)
+end
+
+-- Deletes the pairing this place uses (or would use) from the saved list; the owner's side keeps it until they unpair
+-- it. Every other pairing stays.
+function App.forgetPairing()
+	local remote = Control.remote
+	if not remote then
+		return
+	end
+	editPairings(function(list)
+		return Match.remove(list, remote.url)
+	end)
+	state.remoteMessage = if remote.hub
+		then `Forgot the pairing with {remote.url} (every place of that PC)`
+		else `Forgot the pairing with {remote.url}`
 	state.lostAt = nil
 	loadRemote()
 	App.reconnect()
@@ -633,6 +937,7 @@ end
 function App.reconnect()
 	stopSession()
 	state.backoff = 1
+	resetRemoteProbe()
 	setPhase("connecting", "Reconnecting")
 	wake()
 end
@@ -651,9 +956,14 @@ end
 
 function App.confirm()
 	if state.server then
-		state.confirmed[state.server.hello.pid] = true
+		local id = Match.serverId(state.server.port, state.server.hello)
+		state.confirmed[id] = true
 		if state.plugin then
-			state.plugin:SetSetting(confirmedKey(), state.server.hello.pid)
+			state.plugin:SetSetting(confirmedKey(), id)
+		end
+		if state.server.remote then
+			-- connect with a fresh hello, not the one from before the back-off
+			state.probes = {}
 		end
 	end
 	wake()
@@ -670,7 +980,8 @@ end
 local function agentReconnect(args)
 	if args.anyway then
 		state.anyway = true
-		if state.server then
+		-- a remote serve for another place takes a click in the panel
+		if state.server and not state.server.remote then
 			App.confirm()
 		end
 	end
@@ -777,7 +1088,9 @@ local function startAgent()
 		id = state.id,
 		mode = state.mode,
 		server = function()
-			return state.server
+			-- a remote serve that isn't for this place (and wasn't accepted) sends this Studio no commands
+			local server = state.server
+			return if server and (state.serverAllowed or not server.remote) then server else nil
 		end,
 		helloBody = App.helloBody,
 		alive = function()
@@ -792,20 +1105,22 @@ local function startAgent()
 	})
 end
 
--- Whether the playtest may sync from `server`: the same rule as the edit session (its experience, or the serve the
--- user accepted with "Connect anyway"), and only while the edit session's auto-connect is on.
-local function playtestMaySync(server: Server, matches: boolean): boolean
+-- Whether the playtest may sync from `server`: the same rule as the edit session (this place's serve, or the serve the
+-- user accepted with "Connect anyway", saved), and only while the edit session's auto-connect is on.
+local function playtestMaySync(server: Server, kind: string?): boolean
 	if not livePlaytest() or state.plugin:GetSetting(settingKey()) == false then
 		return false
 	end
-	return matches or state.plugin:GetSetting(confirmedKey()) == server.hello.pid
+	return mayUse(server, kind, true)
 end
 
 -- A playtest's server or client DataModel: the agent's commands and the Output; on the server, the live sync too.
 local function playtestLoop()
 	while state.plugin do
-		local found = Control.discover()
-		local server, matches = choose(found)
+		local found = discover()
+		local server, kind = choose(found)
+		state.serverKind = kind
+		state.serverAllowed = server ~= nil and mayUse(server, kind, true)
 		if server and (not state.server or state.server.hello.pid ~= server.hello.pid) then
 			stopSession() -- serve restarted: start over
 			state.server = server
@@ -823,9 +1138,9 @@ local function playtestLoop()
 				state.mode == "server"
 				and not state.session
 				and current.hello.rojoPort ~= 0
-				and playtestMaySync(current, matches)
+				and playtestMaySync(current, kind)
 			then
-				connect(current)
+				connect(current, playtestMaySync(current, kind))
 			elseif state.mode == "server" and state.session and not livePlaytest() then
 				stopSession()
 				setLiveReload(false)
@@ -856,6 +1171,13 @@ function App.start(plugin: Plugin)
 		wake()
 	end)
 	loadRemote()
+	-- Publishing the place (or its id arriving after the plugin started): that experience's pairing applies.
+	if RunService:IsEdit() then
+		game:GetPropertyChangedSignal("GameId"):Connect(function()
+			loadRemote()
+			App.reconnect()
+		end)
+	end
 	local saved = plugin:GetSetting(settingKey())
 	state.autoConnect = if saved == nil then true else saved == true
 	Log.setLogLevelThunk(function()
@@ -907,9 +1229,12 @@ createUi = function(plugin: Plugin)
 		suggestKey = Assets.suggestKey,
 		pairRemote = App.pairRemote,
 		forgetRemote = App.forgetRemote,
+		useLocal = App.useLocal,
+		forgetPairing = App.forgetPairing,
 	}, VERSION)
 	Claude.new(plugin, panel.toolbar, function()
-		return if state.server then state.server.port else nil
+		-- never another place's serve, unless it was accepted
+		return if state.server and state.serverAllowed then state.server.port else nil
 	end)
 end
 
