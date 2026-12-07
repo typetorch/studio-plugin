@@ -255,11 +255,31 @@ local function savedAt(url: string?): Match.Saved?
 	return nil
 end
 
+-- A pairing's endpoint: the same table while its url, token and hub stay the same, because the Claude window's
+-- connections reconnect when the endpoint changes.
+local endpoints: { [string]: any } = {}
+local function endpointOf(saved: Match.Saved): any
+	local known = endpoints[saved.url]
+	if not known or known.token ~= saved.token or known.hub ~= saved.hub then
+		known = Match.endpoint(saved)
+		endpoints[saved.url] = known
+	end
+	return known
+end
+
+Control.remoteAt = function(url)
+	local saved = savedAt(url)
+	return if saved then endpointOf(saved) else nil
+end
+
 -- Asks `GET /tt/hub` of the hub pairings (every HUB_REFRESH_SECONDS) and, once a session, of this place's other
 -- pairings (an older serve's pairing turns into the PC's hub pairing when its owner updates the CLI). What a hub says
 -- (its name for this device, the running projects it may use) is saved with its pairing. Returns whether the list
 -- changed.
 local function refreshHubs(): boolean
+	if state.useLocal or state.mode ~= "edit" then
+		return false
+	end
 	local plugin = state.plugin
 	local changedAny = false
 	for _, item in state.pairings do
@@ -278,7 +298,7 @@ local function refreshHubs(): boolean
 			if ok then
 				check.failures = 0
 				check.nextAt = os.clock() + HUB_REFRESH_SECONDS
-				if plugin and state.mode == "edit" then
+				if plugin then
 					local list, changed =
 						Match.applyHub(Match.parsePairings(plugin:GetSetting(PAIRINGS_SETTING)), item.url, info)
 					if changed then
@@ -347,19 +367,20 @@ local function discover(): { Server }
 		end
 		return entry.last.probe, entry.last.detail
 	end
-	if refreshHubs() and not state.useLocal then
+	if refreshHubs() then
 		state.remoteCandidates = Match.candidates(state.pairings, game.GameId, game.PlaceId)
 	end
-	local saved, hello, problem, repair = Match.select(state.remoteCandidates, answer, game.GameId, game.PlaceId)
+	local saved, hello, problem, repair, about = Match.select(state.remoteCandidates, answer, game.GameId, game.PlaceId)
 	if learned then
 		state.remoteCandidates = Match.candidates(state.pairings, game.GameId, game.PlaceId)
 	end
-	local inUse = if saved then Match.endpoint(saved) else nil
+	local inUse = if saved then endpointOf(saved) else nil
 	state.remoteMatched = inUse ~= nil and game.GameId ~= 0
 	state.remoteStatus = problem or ""
 	state.remoteRepair = repair
-	local first = state.remoteCandidates[1]
-	Control.remote = inUse or (if first then Match.endpoint(first) else nil)
+	-- what Re-pair and Forget act on: the pairing in use, else the one the Server card's line is about
+	local shown = about or state.remoteCandidates[1]
+	Control.remote = inUse or (if shown then endpointOf(shown) else nil)
 	state.remoteSaved = if Control.remote then savedAt(Control.remote.url) else nil
 	for _, server in Control.discoverLocal(game.GameId, game.PlaceId, state.remoteMatched) do
 		table.insert(found, { port = server.port, hello = server.hello, remote = false })
@@ -467,7 +488,7 @@ local function loop()
 				local server = state.server
 				local ok, hello = Control.request(server.port, "GET", "/tt/hello")
 				-- a hub's running projects (the panel) stay fresh while synced too
-				if state.mode == "edit" and refreshHubs() and not state.useLocal then
+				if refreshHubs() then
 					state.remoteCandidates = Match.candidates(state.pairings, game.GameId, game.PlaceId)
 				end
 				if Control.remote then
@@ -807,7 +828,7 @@ loadRemote = function()
 	state.useLocal = plugin:GetSetting(useLocalKey()) == true
 	state.remoteCandidates = if state.useLocal then {} else Match.candidates(state.pairings, game.GameId, game.PlaceId)
 	local first = state.remoteCandidates[1]
-	Control.remote = if first then Match.endpoint(first) else nil
+	Control.remote = if first then endpointOf(first) else nil
 	state.remoteSaved = if first then first else nil
 	resetRemoteProbe()
 end

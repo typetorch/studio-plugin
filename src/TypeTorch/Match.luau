@@ -509,14 +509,15 @@ end
 -- -> probe, detail, as Control.probe returns them with a hub's statuses read by Match.hubProbe; App adds the
 -- back-off), the first whose serve says it serves this place. In an unpublished place, the first that answers at all
 -- (only ever behind "Connect anyway"). Returns (saved, hello) or nil, the Server card's line about the first pairing
--- that didn't fit (nil when one fits), and whether Re-pair is the fix for it (not for a hub that answered).
+-- that didn't fit (nil when one fits), whether Re-pair is the fix for it (not for a hub that answered), and the
+-- pairing that line is about.
 function Match.select(
 	candidates: { Saved },
 	answer: (Saved) -> (string, any),
 	gameId: number,
 	placeId: number
-): (Saved?, Hello?, string?, boolean)
-	local problem, repair = nil, false
+): (Saved?, Hello?, string?, boolean, Saved?)
+	local problem, repair, about = nil, false, nil
 	for _, saved in candidates do
 		local probe, detail = answer(saved)
 		local kind = if probe == "ok" then Match.classify(detail, gameId, placeId, true) else nil
@@ -531,10 +532,11 @@ function Match.select(
 			if line then
 				problem = line
 				repair = Match.needsRepair(probe, saved)
+				about = saved
 			end
 		end
 	end
-	return nil, nil, problem, repair
+	return nil, nil, problem, repair, about
 end
 
 -- Whether a pairing's problem is fixed by pairing again: a dead tunnel, a refused token, an older serve for another

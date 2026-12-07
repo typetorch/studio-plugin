@@ -362,6 +362,10 @@ test("scenario: after updating, a dead 0.7.2 pairing for the place doesn't hide 
 	eq(used, nil)
 	contains(problem, "typetorch serve devices grant Alice#a1b2c3")
 	eq(repair, false)
+	local _, _, _, _, about = Match.select(order, function(saved)
+		return if saved == hub then "denied" else "dead", "x"
+	end, EXP_B, B_PLACE)
+	eq(about and about.url, HUB_URL, "Re-pair and Forget act on the pairing the line is about")
 	-- with only dead pairings, the first one's line (and Re-pair) as before
 	local _, _, deadProblem, deadRepair = open({ old }, {}, EXP_B, B_PLACE)
 	contains(deadProblem, "isn't answering")

@@ -28,8 +28,10 @@ export type Remote = { url: string, token: string, hub: boolean? }
 export type Endpoint = number | Remote
 
 -- Set by App from the plugin's settings (the panel's Server card): the pairing this place considers. It is used only
--- once its hello matches the place (Match.luau); the bridge (serveBridge) accepts only it.
+-- once its hello matches the place (Match.luau); the bridge (serveBridge) accepts any saved pairing.
 Control.remote = nil :: Remote?
+-- The saved pairing at a url (App), for the bridge: the Play client may use another one than this DataModel picked.
+Control.remoteAt = nil :: ((url: any) -> Remote?)?
 
 export type Hello = {
 	app: string,
@@ -88,10 +90,10 @@ function Control.serveBridge(key: string)
 			return false, "refused"
 		end
 		if type(endpoint) == "table" then
-			if not Control.remote or endpoint.url ~= Control.remote.url then
+			endpoint = if Control.remoteAt then Control.remoteAt(endpoint.url) else nil
+			if not endpoint then
 				return false, "refused"
 			end
-			endpoint = Control.remote
 		elseif not table.find(Control.PORTS, endpoint) then
 			return false, "refused"
 		end
@@ -105,8 +107,10 @@ local function bridged(endpoint: Endpoint, method: string, path: string, body: a
 	if not bridge then
 		return false, "waiting for the playtest server"
 	end
+	-- only the url: the server's copy has the token
+	local target = if type(endpoint) == "table" then { url = endpoint.url } else endpoint
 	local ok, success, result, failure, status =
-		pcall(bridge.InvokeServer, bridge, Control.bridgeKey and Control.bridgeKey(), endpoint, method, path, body)
+		pcall(bridge.InvokeServer, bridge, Control.bridgeKey and Control.bridgeKey(), target, method, path, body)
 	if not ok then
 		return false, tostring(success)
 	end
