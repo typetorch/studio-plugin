@@ -3,9 +3,13 @@
 -- An endpoint is a local port, or a remote serve (`serve --remote` behind a tunnel): its URL and this Studio's device
 -- token, sent as `Authorization: Bearer`. Discovery (App.luau) asks the paired remote (Control.probe) and this
 -- computer's ports (Control.discoverLocal), and Match.luau decides which one fits the open place.
+-- A remote request also names the open place (`X-TypeTorch-Place: <universeId>/<placeId>`): a serve hub (one gateway
+-- per PC, cli 0.16+) routes it to that place's serve; an older serve ignores it.
 
 local HttpService = game:GetService("HttpService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local Match = require(script.Parent.Match)
 
 local Control = {}
 
@@ -19,12 +23,15 @@ Control.HOST = "localhost"
 Control.settings = nil :: Plugin?
 local KNOWN_PORTS_SETTING = "TypeTorchKnownPorts"
 
-export type Remote = { url: string, token: string }
+-- `hub`: the pairing is a serve hub's (Match.parseHub): Rojo's address names the place.
+export type Remote = { url: string, token: string, hub: boolean? }
 export type Endpoint = number | Remote
 
 -- Set by App from the plugin's settings (the panel's Server card): the pairing this place considers. It is used only
--- once its hello matches the place (Match.luau); the bridge (serveBridge) accepts only it.
+-- once its hello matches the place (Match.luau); the bridge (serveBridge) accepts any saved pairing.
 Control.remote = nil :: Remote?
+-- The saved pairing at a url (App), for the bridge: the Play client may use another one than this DataModel picked.
+Control.remoteAt = nil :: ((url: any) -> Remote?)?
 
 export type Hello = {
 	app: string,
@@ -45,10 +52,15 @@ function Control.trimUrl(url: string): string
 	return url
 end
 
--- Where Rojo answers for an endpoint: the local port, or the remote gateway's token path.
+-- The open place for a remote's `X-TypeTorch-Place` header (nil in an unpublished place).
+function Control.placeHeader(): string?
+	return Match.placeHeader(game.GameId, game.PlaceId)
+end
+
+-- Where Rojo answers for an endpoint: the local port, or the remote gateway's token path (a hub's names the place).
 function Control.rojoUrl(endpoint: Endpoint, hello: Hello): string
 	if type(endpoint) == "table" then
-		return `{endpoint.url}/r/{endpoint.token}`
+		return Match.rojoAddress(endpoint.url, endpoint.token, endpoint.hub, game.GameId, game.PlaceId)
 	end
 	return `http://{Control.HOST}:{hello.rojoPort}`
 end
@@ -78,10 +90,10 @@ function Control.serveBridge(key: string)
 			return false, "refused"
 		end
 		if type(endpoint) == "table" then
-			if not Control.remote or endpoint.url ~= Control.remote.url then
+			endpoint = if Control.remoteAt then Control.remoteAt(endpoint.url) else nil
+			if not endpoint then
 				return false, "refused"
 			end
-			endpoint = Control.remote
 		elseif not table.find(Control.PORTS, endpoint) then
 			return false, "refused"
 		end
@@ -90,31 +102,38 @@ function Control.serveBridge(key: string)
 	bridge.Parent = ReplicatedStorage
 end
 
-local function bridged(endpoint: Endpoint, method: string, path: string, body: any?): (boolean, any)
+local function bridged(endpoint: Endpoint, method: string, path: string, body: any?): (boolean, any, string?, number?)
 	local bridge = ReplicatedStorage:FindFirstChild(BRIDGE_NAME)
 	if not bridge then
 		return false, "waiting for the playtest server"
 	end
-	local ok, success, result = pcall(bridge.InvokeServer, bridge, Control.bridgeKey and Control.bridgeKey(), endpoint, method, path, body)
+	-- only the url: the server's copy has the token
+	local target = if type(endpoint) == "table" then { url = endpoint.url } else endpoint
+	local ok, success, result, failure, status =
+		pcall(bridge.InvokeServer, bridge, Control.bridgeKey and Control.bridgeKey(), target, method, path, body)
 	if not ok then
 		return false, tostring(success)
 	end
-	return success == true, result
+	return success == true,
+		result,
+		if type(failure) == "string" then failure else nil,
+		if type(status) == "number" then status else nil
 end
 
--- One request; returns (ok, decoded body or error text, failure). Never throws. `failure` says why it failed:
--- "noAnswer" (no HTTP answer at all), "badResponse" (an answer that isn't JSON: not a serve, or a dead quick tunnel's
--- error page) or "http" (a serve's JSON error).
-function Control.request(endpoint: Endpoint, method: string, path: string, body: any?): (boolean, any, string?)
+-- One request; returns (ok, decoded body or error text, failure, HTTP status). Never throws. `failure` says why it
+-- failed: "noAnswer" (no HTTP answer at all), "badResponse" (an answer that isn't JSON: not a serve, or a dead quick
+-- tunnel's error page) or "http" (a serve's or hub's JSON error, with its status: a hub's 403/404/409, Match.hubProbe).
+function Control.request(endpoint: Endpoint, method: string, path: string, body: any?): (boolean, any, string?, number?)
 	if Control.viaBridge then
-		local ok, result = bridged(endpoint, method, path, body)
-		return ok, result, if ok then nil else "noAnswer"
+		local ok, result, failure, status = bridged(endpoint, method, path, body)
+		return ok, result, if ok then nil else failure or "noAnswer", status
 	end
 	local headers = { ["X-TypeTorch"] = "1", ["Content-Type"] = "application/json" }
 	local url
 	if type(endpoint) == "table" then
 		url = endpoint.url .. path
 		headers.Authorization = `Bearer {endpoint.token}`
+		headers["X-TypeTorch-Place"] = Control.placeHeader()
 	else
 		url = `http://{Control.HOST}:{endpoint}{path}`
 	end
@@ -132,14 +151,18 @@ function Control.request(endpoint: Endpoint, method: string, path: string, body:
 		decoded = HttpService:JSONDecode(response.Body)
 	end)
 	if not decodedOk then
-		return false, `bad response from {Control.describe(endpoint)} (HTTP {response.StatusCode})`, "badResponse"
+		return false,
+			`bad response from {Control.describe(endpoint)} (HTTP {response.StatusCode})`,
+			"badResponse",
+			response.StatusCode
 	end
 	if not response.Success then
 		return false,
 			if type(decoded) == "table" and decoded.error then decoded.error else `HTTP {response.StatusCode}`,
-			"http"
+			"http",
+			response.StatusCode
 	end
-	return true, decoded
+	return true, decoded, nil, response.StatusCode
 end
 
 -- The playtest server's log history, from the Play client (through the bridge). Returns (ok, text or error text).
@@ -191,6 +214,7 @@ function Control.streamTarget(endpoint: Endpoint, userId: number): (string, { [s
 	local headers = { ["X-TypeTorch"] = "1" }
 	if type(endpoint) == "table" then
 		headers.Authorization = `Bearer {endpoint.token}`
+		headers["X-TypeTorch-Place"] = Control.placeHeader()
 		local url = string.gsub(endpoint.url, "^http", "ws")
 		return `{url}/tt/claude/stream`, headers
 	end
@@ -198,8 +222,8 @@ function Control.streamTarget(endpoint: Endpoint, userId: number): (string, { [s
 end
 
 -- Trades a pairing code from `typetorch serve pair` for a device token. `userId`: this Studio's Roblox user, whose
--- prompts the Claude window sends. Returns (ok, token or error text).
-function Control.pair(url: string, code: string, name: string, userId: number?): (boolean, string)
+-- prompts the Claude window sends. Returns (ok, token or error text, the device's grant: a hub's answer only).
+function Control.pair(url: string, code: string, name: string, userId: number?): (boolean, string, Match.Grant?)
 	local ok, response = pcall(HttpService.RequestAsync, HttpService, {
 		Url = `{Control.trimUrl(url)}/tt/pair`,
 		Method = "POST",
@@ -219,7 +243,19 @@ function Control.pair(url: string, code: string, name: string, userId: number?):
 	if not response.Success or type(decoded.token) ~= "string" then
 		return false, decoded.error or `HTTP {response.StatusCode}`
 	end
-	return true, decoded.token
+	return true, decoded.token, Match.parseGrant(decoded.grant)
+end
+
+-- Asks a remote whether it is a serve hub (`GET /tt/hub`): (true, Match.HubInfo: its name for this device and the
+-- running projects this device may use), (false, nil) when something answered that isn't a hub (an older serve), or
+-- (false, error text) when nothing did.
+function Control.hubInfo(remote: Remote): (boolean, any)
+	local ok, answer, failure = Control.request(remote, "GET", "/tt/hub")
+	local info = if ok then Match.parseHub(answer) else nil
+	if info then
+		return true, info
+	end
+	return false, if ok or failure == "http" then nil else answer or "no answer"
 end
 
 local function knownPorts(): { [number]: boolean }
@@ -260,17 +296,18 @@ local function isServe(ok: boolean, hello: any): boolean
 end
 
 -- Asks one endpoint who it is. Returns ("ok", hello), ("dead", error text) when nothing answers or what answers isn't
--- a serve (a quick tunnel whose serve restarted answers with Cloudflare's error page), or ("refused", error text)
--- when a serve answers with an error (e.g. it doesn't know this Studio's token any more).
-function Control.probe(endpoint: Endpoint): (string, any)
-	local ok, hello, failure = Control.request(endpoint, "GET", "/tt/hello")
+-- a serve (a quick tunnel whose serve restarted answers with Cloudflare's error page), or ("refused", error text,
+-- HTTP status) when a serve or hub answers with an error (e.g. it doesn't know this Studio's token any more; a hub's
+-- 403/404/409 are read by Match.hubProbe).
+function Control.probe(endpoint: Endpoint): (string, any, number?)
+	local ok, hello, failure, status = Control.request(endpoint, "GET", "/tt/hello")
 	if isServe(ok, hello) then
 		return "ok", hello
 	end
 	if ok then
 		return "dead", "not a typetorch serve"
 	end
-	return if failure == "http" then "refused" else "dead", hello
+	return if failure == "http" then "refused" else "dead", hello, status
 end
 
 -- Finds the serves on this computer. serve takes the first free control port, so the ports are probed in order, one

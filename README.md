@@ -112,6 +112,23 @@ local serve and keeps its pairing (**Use the paired serve** goes back). A quick 
 less often (up to once a minute), and **Re-pair** with the owner's new link replaces only that place's pairing. The
 pairing 0.7.1 kept for all places moves into the list, and learns its place the first time its serve answers.
 
+### One pairing per PC (serve hub, CLI 0.16+, plugin 0.7.3+)
+
+With a CLI that has the serve hub, every `tt serve --remote` on the owner's PC shares one gateway and one tunnel, and a
+device is granted projects (`tt serve pair --projects`, `tt serve devices grant <device> <projects>`). The plugin
+tells a hub by `GET /tt/hub` right after pairing and keeps it as one pairing for that PC, never tied to a place: it is
+asked from every published place, every request names the open place (`X-TypeTorch-Place: <universeId>/<placeId>`,
+also on the Claude WebSocket) and Rojo's address does too (`<url>/r/<token>/p/<universeId>-<placeId>`), so the hub
+picks that place's serve. Pairing once per PC is enough: opening another granted project's place uses the same pairing.
+The Server card shows the hub's name for this Studio (the `#id` the owner's `tt serve devices` lists) and the running
+projects it may use. When the hub has nothing for the place it says why, with no Re-pair: not granted ("on the owner's
+PC run `typetorch serve devices grant <device> <project>`"), or granted but no serve running for it ("start
+`typetorch serve --remote` in its repo"); the plugin keeps asking, so a later grant or a started serve is picked up.
+The hello that comes back is still checked: if the hub answers with another place's serve of the experience, it isn't
+synced. A pairing made with an older serve whose owner updates the CLI turns into the hub pairing (the hub keeps its
+token). Older serves keep the per-place behaviour above, and in an unpublished place no place is sent (the hub then
+uses the device's only running project).
+
 ## Claude
 
 The toolbar's **Claude** button opens a chat with Claude Code on the machine that runs `tt serve --claude`
@@ -174,11 +191,14 @@ The control API's contract is `src/serve/protocol.ts` in typetorch/cli; the two 
 - `src/TypeTorch/Claude.luau`: the Claude window (`/tt/claude/...` on serve, which talks to remote-claude).
 - `src/TypeTorch/StudioTools.luau`: Claude's game tools on the open place, for prompts from this chat (Edit only).
 - `src/TypeTorch/Match.luau`: which serve a Studio may use, as pure functions (no Roblox APIs): a hello against the open
-  place, the server to attach to, whether it may sync, the pairing store (one entry per place: upsert, forget, migrate,
-  learn), which pairings a place asks and which one it uses, the remote's back-off and the Server card's lines. `npm test` (`lune run tests/run`, [Lune](https://lune-org.github.io) 0.10) runs
-  `tests/match.spec.luau` and compiles every source file.
+  place, the server to attach to, whether it may sync, the pairing store (one entry per place, or per PC for a serve
+  hub: upsert, forget, migrate, learn), which pairings a place asks and which one it uses, a hub's place header, Rojo
+  path and 403/404/409, the remote's back-off and the Server card's lines. `npm test` (`lune run tests/run`,
+  [Lune](https://lune-org.github.io) 0.10) runs `tests/match.spec.luau` and `tests/hub.spec.luau` and compiles every
+  source file.
 - `src/TypeTorch/Control.luau`: the control API client (cli `src/serve/protocol.ts` is the contract): a local port, or
-  a paired remote serve (its URL plus a device token; Rojo at `<url>/r/<token>`).
+  a paired remote serve (its URL plus a device token and the place header; Rojo at `<url>/r/<token>`, or a hub's
+  `<url>/r/<token>/p/<universeId>-<placeId>`).
 - `vendor/rojo/`: Rojo's plugin core, unchanged except where marked.
 - `assets/toolbar-icon.png` (32 px) and `toolbar-icon@2x.png` (64 px): the TypeTorch logo for the toolbar button. Upload
   the 32 px one as an image asset and put its `rbxassetid://` in `TOOLBAR_ICON` (`Panel.luau`). The logo's source is
