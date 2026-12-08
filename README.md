@@ -112,7 +112,7 @@ local serve and keeps its pairing (**Use the paired serve** goes back). A quick 
 less often (up to once a minute), and **Re-pair** with the owner's new link replaces only that place's pairing. The
 pairing 0.7.1 kept for all places moves into the list, and learns its place the first time its serve answers.
 
-### One pairing per PC (serve hub, CLI 0.16+, plugin 0.7.3+)
+### One pairing per PC (serve hub, CLI 0.20+, plugin 0.7.3+)
 
 With a CLI that has the serve hub, every `tt serve --remote` on the owner's PC shares one gateway and one tunnel, and a
 device is granted projects (`tt serve pair --projects`, `tt serve devices grant <device> <projects>`). The plugin
@@ -152,7 +152,7 @@ their own worktree on the serve machine (dev-server 0.4.0), so several devs can 
 - **New chat**; tap the status line for recent chats; the copy icon on a reply selects its Markdown for Ctrl+C. Images
   Claude shows are drawn in the chat. The chat is kept on serve per user, so it follows you between Edit and Play.
 - **Apply this change?** When a run changed files, remote-claude commits them and the reply ends in a card with the
-  summary and the changed files (+/- lines). Apply and Deploy to dev need dev-server 0.4.0, which is not on npm yet;
+  summary and the changed files (+/- lines). Apply and Deploy to dev need dev-server 0.4.0 or later;
   `tt serve --claude` from CLI 0.12.2 on needs it to start at all (0.3.3 refuses `--deploy-branch`):
   - **Apply** (green) puts the change into the checkout serve's Rojo syncs to Studio, uncommitted, so you review and
     commit it there. A change to lines that changed there too is refused and the checkout is left as it was.
